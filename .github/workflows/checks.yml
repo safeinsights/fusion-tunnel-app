@@ -253,11 +253,9 @@ jobs:
     # Versioning: the image tag is `version` from package.json, bumped in the PR. If Harbor
     # already has that tag (Dependabot and CI-only merges), the image steps are skipped; the
     # release step is gated separately so a re-run after a partial failure finishes the job
-    # instead of skipping it. `latest` follows the version on main, not the SHA: it moves when
-    # main's package.json still carries this run's version and Harbor's `latest` is not already
-    # that image. So a re-run of an older run republishes its own version but never regresses
-    # `latest`, and a version whose own run lost the race to a later non-bumping merge (or whose
-    # `latest` push failed) still gets `latest` moved by the next run.
+    # instead of skipping it. Only the version tag is ever pushed: there is no `latest`
+    # or other floating tag (Harbor rejected moving `latest` as immutable), so consumers pin a
+    # version.
     # Do NOT add a `pull_request` trigger, a same-repo-PR gate, or a PR-head checkout here.
     publish:
         name: Publish image to Harbor
@@ -294,40 +292,25 @@ jobs:
             # Anonymous read against the public project, so a no-op run never touches a secret.
             # 200 = already published (skip the image steps), 404 = not there yet (also the very
             # first push, when the repository itself does not exist), anything else is an outage
-            # that must not be papered over. `latest` is looked up the same way so the job can tell
-            # whether it already points at this version's image.
+            # that must not be papered over.
             - name: Check whether Harbor already has this version
               id: harbor
               env:
                   VERSION: ${{ steps.version.outputs.version }}
               run: |
-                  # Prints the artifact's digest, or nothing when Harbor does not have the tag.
-                  digest_of() {
-                      local code
-                      code="$(curl -sS --retry 3 --max-time 30 -o "$RUNNER_TEMP/artifact.json" -w '%{http_code}' \
-                          "https://$HARBOR_HOST/api/v2.0/projects/safeinsights-public/repositories/fusion-tunnel-app/artifacts/$1")"
-                      case "$code" in
-                          200) jq -er '.digest' "$RUNNER_TEMP/artifact.json" ;;
-                          404) ;;
-                          *)
-                              echo "::error::Harbor returned HTTP $code for $IMAGE:$1" >&2
-                              return 1
-                              ;;
-                      esac
-                  }
-                  version_digest="$(digest_of "$VERSION")"
-                  latest_digest="$(digest_of latest)"
-                  if [[ -n "$version_digest" ]]; then
-                      echo "image-exists=true" >> "$GITHUB_OUTPUT"
-                      echo "$IMAGE:$VERSION already exists; it will not be rebuilt."
-                  else
-                      echo "image-exists=false" >> "$GITHUB_OUTPUT"
-                  fi
-                  if [[ -n "$version_digest" && "$version_digest" == "$latest_digest" ]]; then
-                      echo "latest-is-version=true" >> "$GITHUB_OUTPUT"
-                  else
-                      echo "latest-is-version=false" >> "$GITHUB_OUTPUT"
-                  fi
+                  code="$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' \
+                      "https://$HARBOR_HOST/api/v2.0/projects/safeinsights-public/repositories/fusion-tunnel-app/artifacts/$VERSION")"
+                  case "$code" in
+                      200)
+                          echo "image-exists=true" >> "$GITHUB_OUTPUT"
+                          echo "$IMAGE:$VERSION already exists; it will not be rebuilt."
+                          ;;
+                      404) echo "image-exists=false" >> "$GITHUB_OUTPUT" ;;
+                      *)
+                          echo "::error::Harbor returned HTTP $code for $IMAGE:$VERSION"
+                          exit 1
+                          ;;
+                  esac
             # A tag that already points at a different commit means a version number was reused:
             # a human mistake to surface, not to paper over.
             - name: Check whether the GitHub release exists
@@ -351,39 +334,14 @@ jobs:
                           exit 1
                       fi
                   fi
-            - name: Decide whether :latest should move
-              id: latest
-              env:
-                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-                  VERSION: ${{ steps.version.outputs.version }}
-                  LATEST_IS_VERSION: ${{ steps.harbor.outputs.latest-is-version }}
-              run: |
-                  main_version="$(gh api -H 'Accept: application/vnd.github.raw+json' \
-                      "repos/${GITHUB_REPOSITORY}/contents/package.json?ref=main" | jq -r '.version')"
-                  if [[ "$main_version" != "$VERSION" ]]; then
-                      echo "move=false" >> "$GITHUB_OUTPUT"
-                      echo "main is at $main_version, not $VERSION; :latest will not move."
-                  elif [[ "$LATEST_IS_VERSION" == "true" ]]; then
-                      echo "move=false" >> "$GITHUB_OUTPUT"
-                      echo ":latest already is $VERSION."
-                  else
-                      echo "move=true" >> "$GITHUB_OUTPUT"
-                  fi
             - name: Build runtime image
               if: steps.harbor.outputs.image-exists == 'false'
               env:
                   VERSION: ${{ steps.version.outputs.version }}
               run: docker build --platform linux/amd64 --target runtime -t "$IMAGE:$VERSION" .
-            # Already published by an earlier run that could not move :latest; fetch it (anonymous,
-            # public project) so it can be re-tagged.
-            - name: Pull the published image to re-tag as latest
-              if: steps.harbor.outputs.image-exists == 'true' && steps.latest.outputs.move == 'true'
-              env:
-                  VERSION: ${{ steps.version.outputs.version }}
-              run: docker pull --platform linux/amd64 "$IMAGE:$VERSION"
             # The only step that can see the Harbor credentials.
             - name: Log in to Harbor
-              if: steps.harbor.outputs.image-exists == 'false' || steps.latest.outputs.move == 'true'
+              if: steps.harbor.outputs.image-exists == 'false'
               env:
                   HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
                   HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
@@ -395,21 +353,10 @@ jobs:
                   echo "$HARBOR_PASSWORD" | docker login "$HARBOR_HOST" --username "$HARBOR_USERNAME" --password-stdin
             - name: Push image
               id: push
-              if: steps.harbor.outputs.image-exists == 'false' || steps.latest.outputs.move == 'true'
+              if: steps.harbor.outputs.image-exists == 'false'
               env:
                   VERSION: ${{ steps.version.outputs.version }}
-                  IMAGE_EXISTS: ${{ steps.harbor.outputs.image-exists }}
-                  MOVE_LATEST: ${{ steps.latest.outputs.move }}
-              run: |
-                  if [[ "$IMAGE_EXISTS" == "false" ]]; then
-                      docker push "$IMAGE:$VERSION"
-                  fi
-                  if [[ "$MOVE_LATEST" == "true" ]]; then
-                      docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
-                      docker push "$IMAGE:latest"
-                  else
-                      echo "Leaving :latest untouched."
-                  fi
+              run: docker push "$IMAGE:$VERSION"
             - name: Log out of Harbor
               if: always()
               run: docker logout "$HARBOR_HOST" || true
@@ -430,23 +377,13 @@ jobs:
                   VERSION: ${{ steps.version.outputs.version }}
                   IMAGE_EXISTS: ${{ steps.harbor.outputs.image-exists }}
                   RELEASE_EXISTS: ${{ steps.release.outputs.release-exists }}
-                  MOVE_LATEST: ${{ steps.latest.outputs.move }}
                   PUSH_OUTCOME: ${{ steps.push.outcome }}
                   RELEASE_OUTCOME: ${{ steps.create-release.outcome }}
               run: |
                   {
                       echo "### Publish ${VERSION:-(version unreadable)}"
                       if [[ "$PUSH_OUTCOME" == "success" ]]; then
-                          if [[ "$IMAGE_EXISTS" == "false" ]]; then
-                              echo "- image: pushed \`$IMAGE:$VERSION\`"
-                          else
-                              echo "- image: \`$IMAGE:$VERSION\` was already in Harbor"
-                          fi
-                          if [[ "$MOVE_LATEST" == "true" ]]; then
-                              echo "- latest: moved to $VERSION"
-                          else
-                              echo "- latest: left untouched"
-                          fi
+                          echo "- image: pushed \`$IMAGE:$VERSION\`"
                       elif [[ "$PUSH_OUTCOME" == "skipped" && "$IMAGE_EXISTS" == "true" ]]; then
                           echo "- image: \`$IMAGE:$VERSION\` was already in Harbor, skipped"
                       else

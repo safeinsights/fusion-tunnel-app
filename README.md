@@ -103,11 +103,11 @@ Dependabot (`.github/dependabot.yml`) bumps the SHA-pinned actions weekly with a
 
 Images are published by CI, never by hand. The image tag is `version` in `package.json`, so a release is a PR that bumps it (semver: patch for fixes, minor for new behaviour, major for a Local API or relay wire break).
 
-- **On merge to main**, once every check is green, the `publish` job builds the `runtime` target and pushes `harbor.safeinsights.org/safeinsights-public/fusion-tunnel-app:<version>`, moves `:latest` to it while main still carries that version, then creates the `v<version>` git tag and a GitHub Release with generated notes. The first publish creates the Harbor repository.
+- **On merge to main**, once every check is green, the `publish` job builds the `runtime` target and pushes `harbor.safeinsights.org/safeinsights-public/fusion-tunnel-app:<version>`, then creates the `v<version>` git tag and a GitHub Release with generated notes. The first publish creates the Harbor repository. CI pushes only the version tag and never `:latest`, so always pull a pinned version.
 - **Merges that do not bump the version publish nothing** (Dependabot, CI-only or docs-only changes): the job sees the tag already in Harbor and skips the image steps without logging in. A reused version number (tag `v<version>` already pointing at another commit) fails the job rather than overwriting anything.
 - **Concurrent merges** queue behind one another (`concurrency: publish-main`, `queue: max`), so no version is dropped.
 - **Credentials** are a Harbor robot account scoped to push on `safeinsights-public/fusion-tunnel-app`, stored as `HARBOR_USERNAME` / `HARBOR_PASSWORD` in the `harbor` GitHub environment (deployment branches: protected branches only, which is `main`). Nothing in the repo or in a PR-reachable job can read them.
-- **When a publish fails**, the run's step summary says which parts landed (image, `:latest`, release); re-running the job finishes whatever is missing without repeating what already landed.
+- **When a publish fails**, the run's step summary says which parts landed (image, release); re-running the job finishes whatever is missing without repeating what already landed.
 
 ### Reusing this in another app
 
