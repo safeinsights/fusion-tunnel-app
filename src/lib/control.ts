@@ -24,6 +24,8 @@ export type ControlDeps = {
     exchange: Exchange
     caps?: CapsMeter
     verifiedPeer: (peer: VerifiedPeer) => void
+    /** Longest life the issuer gives a relay token; one that expires later than this is refused. */
+    relayTokenMaxLifetimeMs: number
     now?: () => number
 }
 
@@ -35,13 +37,17 @@ export type PeerKeyOutcome =
     { ok: true; accepted: boolean; generation: number } | { ok: false; reason: PeerKeyRejection | 'not_awaiting' }
 
 export type RelayTokenOutcome =
-    { ok: true; expiresAt: string } | { ok: false; reason: 'undecodable' | 'mismatch' | 'expired' | 'older' }
+    | { ok: true; expiresAt: string }
+    | { ok: false; reason: 'undecodable' | 'mismatch' | 'expired' | 'too_far' | 'older' }
 
 type RelayTokenView = { relaySessionId?: unknown; role?: unknown; fingerprint?: unknown; exp?: unknown }
 
 type FlagReason = Exclude<StatusReport['reason'], 'interval'>
 
 // A final report stays flagged until the process is gone; the others are cleared by an acknowledgement.
+// Allowance for the issuer's clock running ahead of this one when judging a token's expiry.
+const TOKEN_CLOCK_SKEW_MS = 60_000
+
 const FINAL_REASONS: ReadonlySet<FlagReason> = new Set(['terminal', 'shutdown'])
 
 // The tunnel carries the relay token and never verifies it; it reads the claims only to refuse one
@@ -164,6 +170,13 @@ export class Control extends EventEmitter<ControlEvents> {
         }
         const exp = claims.exp as number
         if (exp * 1000 <= this.now()) return { ok: false, reason: 'expired' }
+        // The signature cannot be checked here, and "not older than the one held" would otherwise let
+        // one forged token with a distant expiry shut out every genuine replacement. Bounded by the
+        // issuer's lifetime, a forged token is overtaken by the next genuine one minted after it.
+        if (exp * 1000 > this.now() + this.deps.relayTokenMaxLifetimeMs + TOKEN_CLOCK_SKEW_MS) {
+            log.warn('control.relay_token_too_far', { legId: bundle.legId, expiresAt })
+            return { ok: false, reason: 'too_far' }
+        }
         if (exp < (expOf(this.relayToken) ?? 0)) return { ok: false, reason: 'older' }
         this.relayToken = token
         log.info('control.relay_token_replaced', { legId: bundle.legId, expiresAt })

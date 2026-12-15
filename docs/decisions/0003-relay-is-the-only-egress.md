@@ -32,7 +32,10 @@ class (issuance, refresh, audience and scope hardening) is deleted.
 No trust anchor moves. A key blob is verified against the pinned peer-org key whatever carried it,
 and generation monotonicity is still enforced in the tunnel (`src/lib/control.ts`). A relay token
 is only ever presented to the relay, which verifies it; the tunnel refuses one whose claims name
-another session or role.
+another session, role or tunnel identity. Because it cannot check the signature, it also refuses one
+that expires later than the issuer's lifetime allows (`FUSION_RELAY_TOKEN_MAX_LIFETIME_MS`, 15 min):
+without that bound, a forged token with a distant expiry would be held and every genuine
+replacement refused as older.
 
 ## What it costs, and how the code answers §17.4
 

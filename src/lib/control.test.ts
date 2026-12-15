@@ -185,6 +185,8 @@ describe('brokered local routes', () => {
             [mint({ fingerprint: previousLaunch }), 'mismatch'],
             [mint({ expiresInS: -5 }), 'expired'],
             [mint({ expiresInS: 60 }), 'older'],
+            // unverifiable here, so one outliving anything the issuer mints must not be held (EB-13)
+            [mint({ expiresInS: 24 * 3600 }), 'too_far'],
         ] as const) {
             const res = await setup.post('/local/relay-token', { relayToken: wrong })
             expect(res.status).toBe(409)

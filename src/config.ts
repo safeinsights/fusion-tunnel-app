@@ -44,6 +44,11 @@ export const TUNING_DEFAULTS = Object.freeze({
      * the Setup App's poll interval plus its slowest Management App call.
      */
     statusHandoverMs: 30_000,
+    /**
+     * Longest life the Management App gives a relay token. The tunnel cannot check a token's
+     * signature, so this is what stops a forged one from outliving every genuine replacement.
+     */
+    relayTokenMaxLifetimeMs: 15 * 60 * 1000,
 })
 
 export type Tuning = { -readonly [K in keyof typeof TUNING_DEFAULTS]: number }
@@ -67,6 +72,7 @@ export const TUNING_ENV: Readonly<Record<keyof Tuning, string>> = Object.freeze(
     inboxMaxBytes: 'FUSION_INBOX_MAX_BYTES',
     exitGraceMs: 'FUSION_EXIT_GRACE_MS',
     statusHandoverMs: 'FUSION_STATUS_HANDOVER_MS',
+    relayTokenMaxLifetimeMs: 'FUSION_RELAY_TOKEN_MAX_LIFETIME_MS',
 })
 
 type Env = Record<string, string | undefined>

@@ -148,6 +148,7 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
                 exchange,
                 caps,
                 verifiedPeer: (peer) => tunnel.verifiedPeer(peer),
+                relayTokenMaxLifetimeMs: config.tuning.relayTokenMaxLifetimeMs,
                 now: () => now().getTime(),
             })
             // Before the CONFIGURED transition, so the first status read already carries it.
@@ -260,6 +261,7 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
             const why = {
                 mismatch: 'the relay token is for a different session, role or tunnel identity',
                 expired: 'the relay token has already expired',
+                too_far: 'the relay token expires later than the issuer allows',
                 older: 'the relay token expires before the one already held',
             }[outcome.reason]
             return error(409, 'CONFLICT', why, { reason: outcome.reason })
