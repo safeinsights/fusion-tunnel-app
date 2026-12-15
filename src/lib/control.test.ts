@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createIdentity, type Identity } from '@/lib/identity'
 import { installExitPolicy } from '@/lib/exit'
 import { signKeyBlob, StatusReportSchema, type PeerKeyResponse } from '@/schemas/bma'
@@ -202,6 +202,44 @@ describe('brokered local routes', () => {
         expect((await setup.get('/local/status')).status).toBe(200)
         expect((await setup.post('/local/relay-token', {})).status).toBe(400)
         expect(tunnel.control!.currentRelayToken()).toBe(token)
+    })
+
+    it('refuses a bundle whose first relay token outlives the configured maximum', async () => {
+        const { setup, tunnel } = await start(false)
+        const bundleWith = (expiresInS: number) =>
+            makeBundle({
+                relay: {
+                    ...RELAY,
+                    token: mintRelayToken({
+                        relaySessionId: RELAY.sessionId,
+                        role: 'destination',
+                        fingerprint: tunnel.identity.fingerprint,
+                        popKey: tunnel.identity.popKey,
+                        expiresInS,
+                    }),
+                },
+            })
+        const refused = await setup.post('/local/configure', bundleWith(24 * 3600))
+        expect(refused.status).toBe(400)
+        expect(tunnel.bundle).toBeUndefined()
+        expect((await setup.post('/local/configure', bundleWith(600))).status).toBe(200)
+    })
+
+    it('flags near_limit once: more traffic does not outrun the acknowledgement', async () => {
+        const { setup, tunnel } = await start(false)
+        tunnel.configure(makeBundle({ relay: RELAY, role: 'source', caps: { maxRounds: 10 } }))
+        vi.spyOn(tunnel.caps!, 'nearLimit').mockReturnValue(true)
+        const deliver = () => tunnel.channel!.emit('delivery', { type: 'delivered', messageId: 'm', kind: 'query' })
+        deliver()
+        const offered = (await setup.get('/local/status')).body
+        expect(offered.report.reason).toBe('near_limit')
+        deliver()
+        expect((await setup.get('/local/status')).body.reportSeq).toBe(offered.reportSeq)
+        await setup.post('/local/status/ack', { reportSeq: offered.reportSeq })
+        deliver()
+        const after = (await setup.get('/local/status')).body
+        expect(after.report.reason).toBe('interval')
+        expect(after).not.toHaveProperty('reportSeq')
     })
 
     it('ignores a stale PEER frame for a key already replaced, and stops asking once the channel is up', async () => {

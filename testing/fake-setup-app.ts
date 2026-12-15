@@ -63,6 +63,8 @@ export type BrokerOptions = {
     tokenRefreshLeadMs?: number
     /** Give up once the tunnel has been unreachable for this many consecutive polls. */
     maxUnreachablePolls?: number
+    /** Longest wait between relay-token deliveries the tunnel keeps refusing (doubling from pollMs). */
+    tokenRetryMaxMs?: number
     /**
      * Bound on every request the broker makes. The steps of a poll run one after another, so a call
      * left to hang would hold up token refresh and status with it.
@@ -89,6 +91,8 @@ export const BROKER_DEFAULTS = Object.freeze({
     tokenRefreshLeadMs: 120_000,
     maxUnreachablePolls: 10,
     requestTimeoutMs: 5_000,
+    /** Longest wait between relay-token deliveries the tunnel keeps refusing. */
+    tokenRetryMaxMs: 60_000,
 })
 
 export class FakeSetupApp {
@@ -226,6 +230,9 @@ export class FakeSetupApp {
         /** The flag last forwarded: the tunnel offers it again until the acknowledgement lands. */
         let forwardedSeq: number | undefined
         let unacked: number | undefined
+        /** A refused relay token is not retried every poll: each try mints a session at the Management App. */
+        let tokenRefusals = 0
+        let tokenRetryAt = 0
 
         const brokerPeerKey = async (status: LocalStatusResponse): Promise<void> => {
             // Until the channel is up the peer may re-provision without any presence change reaching the
@@ -259,9 +266,20 @@ export class FakeSetupApp {
         const brokerRelayToken = async (status: LocalStatusResponse): Promise<void> => {
             if (!status.relayTokenExpiresAt) return
             if (Date.parse(status.relayTokenExpiresAt) - tuning.tokenRefreshLeadMs > Date.now()) return
+            if (Date.now() < tokenRetryAt) return
             const session = await this.relaySession(request, tuning.requestTimeoutMs)
             const delivered = await local('POST', '/local/relay-token', { relayToken: session.relayToken })
-            if (delivered.status !== 200) throw new Error(`relay-token delivery returned ${delivered.status}`)
+            if (delivered.status !== 200) {
+                const body = (await delivered.json().catch(() => ({}))) as { reason?: string }
+                tokenRetryAt = Date.now() + Math.min(tuning.pollMs * 2 ** ++tokenRefusals, tuning.tokenRetryMaxMs)
+                emit('broker.relay_token_refused', {
+                    legId: request.legId,
+                    status: delivered.status,
+                    ...(body.reason ? { reason: body.reason } : {}),
+                })
+                return
+            }
+            tokenRefusals = 0
             emit('broker.relay_token_delivered', { legId: request.legId, expiresAt: session.relayTokenExpiresAt })
         }
 

@@ -72,6 +72,15 @@ const expiryOf = (token: string): string | undefined => {
     return exp === undefined ? undefined : new Date(exp * 1000).toISOString()
 }
 
+/**
+ * Whether a relay token claims a longer life than the issuer grants. Checked on the bundle's first
+ * token too: a lifetime mismatch should fail provisioning, not the first refresh mid-study.
+ */
+export const relayTokenTooFar = (token: string, nowMs: number, maxLifetimeMs: number): boolean => {
+    const exp = expOf(token)
+    return exp !== undefined && exp * 1000 > nowMs + maxLifetimeMs + TOKEN_CLOCK_SKEW_MS
+}
+
 export class Control extends EventEmitter<ControlEvents> {
     private relayToken: string
     private lastSeenGeneration: number | undefined
@@ -81,6 +90,7 @@ export class Control extends EventEmitter<ControlEvents> {
     private awaiting: number | undefined = 1
     private rejected = false
     private pending: { reason: FlagReason; seq: number } | undefined
+    private nearLimitForwarded = false
     private seq = 0
     private reads = 0
     private messagesSent = 0
@@ -104,7 +114,10 @@ export class Control extends EventEmitter<ControlEvents> {
             if (event.type === 'acked') this.messagesAcked++
             if (event.type === 'delivered') {
                 this.messagesReceived++
-                if (this.deps.caps?.nearLimit()) this.flag('near_limit')
+                // Once per tunnel: a cap stays nearly spent, and a new flag per message would outrun
+                // every acknowledgement. Raised again only if a later flag displaced it unforwarded.
+                const raised = this.nearLimitForwarded || this.pending?.reason === 'near_limit'
+                if (!raised && this.deps.caps?.nearLimit()) this.flag('near_limit')
             }
         })
         this.deps.lifecycle.onTransition((transition) => {
@@ -130,7 +143,9 @@ export class Control extends EventEmitter<ControlEvents> {
 
     /** The Setup App forwarded the flagged report with this sequence number; a final one stays. */
     acknowledge(seq: number): void {
-        if (this.pending?.seq === seq && !FINAL_REASONS.has(this.pending.reason)) this.pending = undefined
+        if (this.pending?.seq !== seq || FINAL_REASONS.has(this.pending.reason)) return
+        if (this.pending.reason === 'near_limit') this.nearLimitForwarded = true
+        this.pending = undefined
     }
 
     /** The current relay token — the relay client's token provider. */
@@ -178,7 +193,7 @@ export class Control extends EventEmitter<ControlEvents> {
         // The signature cannot be checked here, and "not older than the one held" would otherwise let
         // one forged token with a distant expiry shut out every genuine replacement. Bounded by the
         // issuer's lifetime, a forged token is overtaken by the next genuine one minted after it.
-        if (exp * 1000 > this.now() + this.deps.relayTokenMaxLifetimeMs + TOKEN_CLOCK_SKEW_MS) {
+        if (relayTokenTooFar(token, this.now(), this.deps.relayTokenMaxLifetimeMs)) {
             log.warn('control.relay_token_too_far', { legId: bundle.legId, expiresAt })
             return { ok: false, reason: 'too_far' }
         }

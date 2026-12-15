@@ -2,7 +2,7 @@ import type http from 'node:http'
 import { createPublicKey } from 'node:crypto'
 import type { ServerConfig } from '@/config'
 import { bearerMatches, createHttpServer, error, ok, parseBody, Router, type Req, type Res } from '@/http'
-import { Control } from '@/lib/control'
+import { Control, relayTokenTooFar } from '@/lib/control'
 import type { VerifiedPeer } from '@/lib/verify-peer-key'
 import { Channel, type ChannelDeps } from '@/lib/channel'
 import { createIdentity, type Identity } from '@/lib/identity'
@@ -203,6 +203,19 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
             return error(400, 'VALIDATION', 'peerOrgPublicKey is not a valid public key PEM', {
                 issues: [{ path: 'peerOrgPublicKey', message: 'unparseable public key' }],
             })
+        }
+        // The same bound a replacement must meet (control.ts): a tunnel configured for a shorter token
+        // life than the Management App issues would otherwise refuse every refresh and lose the relay.
+        const tooFar = relayTokenTooFar(parsed.data.relay.token, now().getTime(), config.tuning.relayTokenMaxLifetimeMs)
+        if (!bundle && !lifecycle.isTerminal() && tooFar) {
+            return error(
+                400,
+                'VALIDATION',
+                'relay token expires later than FUSION_RELAY_TOKEN_MAX_LIFETIME_MS allows',
+                {
+                    issues: [{ path: 'relay.token', message: 'expiry beyond the configured maximum lifetime' }],
+                },
+            )
         }
         const result = tunnel.configure(parsed.data)
         if (result === 'conflict') return error(409, 'CONFLICT', 'tunnel is already configured with a different bundle')

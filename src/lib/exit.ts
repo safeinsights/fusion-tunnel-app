@@ -48,6 +48,11 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
     const sleep = options.sleep ?? defaultSleep
     const reportTimeoutMs = options.reportTimeoutMs ?? 30_000
     let exiting = false
+    // A stop signal while an ended tunnel is still holding its exit: stop waiting, keep the exit code.
+    let hurry!: () => void
+    const hurried = new Promise<void>((resolve) => {
+        hurry = resolve
+    })
 
     const finish = async (code: number, reason: string): Promise<void> => {
         if (exiting) return
@@ -55,8 +60,8 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
         log.info('tunnel.exiting', { code, reason, state: tunnel.lifecycle.state })
         // Let a Setup App that is collecting status read the terminal report before the API goes away.
         const control = tunnel.control
-        if (control?.hasReader) await Promise.race([control.finalRead(), sleep(reportTimeoutMs)])
-        await sleep(options.graceMs)
+        if (control?.hasReader) await Promise.race([control.finalRead(), sleep(reportTimeoutMs), hurried])
+        await Promise.race([sleep(options.graceMs), hurried])
         tunnel.stop()
         await close(tunnel.server).catch(() => undefined)
         options.exit(code)
@@ -69,7 +74,9 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
 
     return {
         async shutdown(signal) {
-            if (exiting) return
+            // Already ending (or already told to stop): the waits above could outlast the platform's stop
+            // timeout, and a kill would lose the terminal exit code.
+            if (exiting) return hurry()
             exiting = true
             log.info('tunnel.shutdown', { signal, state: tunnel.lifecycle.state })
             // Bounded well inside a container stop timeout (ECS: 30 s before SIGKILL).

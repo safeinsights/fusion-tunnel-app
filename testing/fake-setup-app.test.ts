@@ -1,5 +1,5 @@
 import { installExitPolicy } from '@/lib/exit'
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { v4 as uuidv4 } from 'uuid'
 import { FakeBma } from '@/testing/fake-bma'
 import { FakeRelay } from '@/testing/fake-relay'
@@ -313,6 +313,21 @@ describe('Setup App broker end to end', () => {
             'delivery logged',
         )
         expect(result.bundle.relay.sessionId).toBe(source.tunnel.bundle!.relay.sessionId)
+    })
+
+    it('backs off when the tunnel keeps refusing the replacement relay token', { timeout: 20_000 }, async () => {
+        await bma.stop()
+        await startBma(5)
+        const source = await tunnel()
+        await provision(source, `study-${uuidv4()}`, 'source', {}, { tokenRefreshLeadMs: 4000, pollMs: 100 })
+        vi.spyOn(source.tunnel.control!, 'setRelayToken').mockReturnValue({ ok: false, reason: 'too_far' })
+        const refusals = () => events.filter((e) => e.event === 'broker.relay_token_refused')
+        await until(() => (refusals().length > 0 ? true : undefined), 4000, 'first refusal')
+        expect(refusals()[0]!.fields).toMatchObject({ status: 409, reason: 'too_far' })
+        // 100 ms polls for 1.5 s would be ~15 tries; doubling from 200 ms allows three more
+        await new Promise((r) => setTimeout(r, 1500))
+        expect(refusals().length).toBeGreaterThanOrEqual(2)
+        expect(refusals().length).toBeLessThanOrEqual(4)
     })
 
     it('forwards the terminal status with the code and reason, then stops', { timeout: 20_000 }, async () => {
