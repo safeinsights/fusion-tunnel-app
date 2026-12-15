@@ -68,8 +68,8 @@ describe('StatusReportSchema', () => {
         }
         expect(StatusReportSchema.safeParse(report).success).toBe(true)
         expect(StatusReportSchema.safeParse({ ...report, payload: { rows: [1, 2] } }).success).toBe(false)
-        // the tunnel no longer reports for itself, so there is no report on shutdown
-        expect(StatusReportSchema.safeParse({ ...report, reason: 'shutdown' }).success).toBe(false)
+        // a tunnel told to stop holds out one last report for the Setup App to collect
+        expect(StatusReportSchema.safeParse({ ...report, reason: 'shutdown' }).success).toBe(true)
         expect(
             StatusReportSchema.safeParse({
                 ...report,

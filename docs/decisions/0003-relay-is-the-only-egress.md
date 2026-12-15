@@ -37,11 +37,14 @@ another session or role.
 ## What it costs, and how the code answers §17.4
 
 - **(a) The Setup App is a runtime dependency.** If it stops, no peer key, token or status moves.
-  A tunnel that ends holds its exit (up to 5 s) for a Setup App that has been reading status to
-  collect the terminal report; nothing else in the tunnel waits on it.
+  A tunnel that ends holds its exit (up to `FUSION_STATUS_HANDOVER_MS`, 30 s) for a Setup App that has been reading status to
+  collect the terminal report, and on a stop signal up to 10 s with a `shutdown` report (the platform
+  may be replacing the task, and the counters since the last report must not be lost).
 - **(b) Recovery is poll-bounded.** The attention flag (`awaitingPeerGeneration`: 1 before the
   first key, last + 1 after a peer restart) lets a tight enclave-local poll turn that into
-  seconds. A flagged report (`reason` other than `interval`) is handed over once; `terminal` stays.
+  seconds. A flagged report (`reason` other than `interval`) is offered on every read under one `reportSeq`
+  until the Setup App acknowledges it (`POST /local/status/ack`), so a lost response or a second
+  reader cannot consume it; `terminal` and `shutdown` stay.
 - **(c) Token lifetime is coupled to the poll.** Relay-token lifetime must be at least
   3 × the Setup App poll interval plus the relay's grace window. `relayTokenExpiresAt` on local
   status lets a restarted Setup App know when to refresh without having kept state.
@@ -52,7 +55,6 @@ App's (FU-057).
 ## Removed
 
 `src/lib/bma/client.ts`, `src/lib/bma/credential.ts`, the bundle's `bma.endpoint` /
-`bma.credential`, `POST /tunnel/credential`, `DelegatedCredentialClaimsSchema`, the `shutdown`
-status reason (the Setup App stops the tunnel, so it already knows), and the tunnel tuning knobs
+`bma.credential`, `POST /tunnel/credential`, `DelegatedCredentialClaimsSchema`, and the tunnel tuning knobs
 `FUSION_TOKEN_REFRESH_LEAD_MS`, `FUSION_STATUS_INTERVAL_MS` and `FUSION_PEERKEY_POLL_MS`, whose
 cadences now belong to the Setup App.

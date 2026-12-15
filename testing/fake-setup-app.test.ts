@@ -1,3 +1,4 @@
+import { installExitPolicy } from '@/lib/exit'
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { v4 as uuidv4 } from 'uuid'
 import { FakeBma } from '@/testing/fake-bma'
@@ -370,5 +371,101 @@ describe('Setup App broker end to end', () => {
         source.tunnel.stop()
         await source.close()
         expect(await broker.done).toEqual({ reason: 'tunnel_gone' })
+    })
+
+    it('forwards the shutdown report of a tunnel that was told to stop, then ends', { timeout: 20_000 }, async () => {
+        const { source, src } = await provisionPair()
+        const policy = installExitPolicy(source.tunnel, { exit: () => undefined, graceMs: 5 })
+        await policy.shutdown('SIGTERM')
+        expect(await src.broker.done).toEqual({ reason: 'shutdown', state: 'CHANNEL_UP' })
+        expect(bma.reports.some((r) => r.role === 'source' && r.reason === 'shutdown')).toBe(true)
+    })
+
+    // A Setup App whose view of the tunnel and the Management App the test can bend.
+    const bendable = () => {
+        const bent = { replaced: false, hangPeerKey: false }
+        const fetchImpl: typeof fetch = (input, init) => {
+            const url = String(input)
+            if (bent.replaced && url.endsWith('/local/status')) {
+                return Promise.resolve(Response.json({ state: 'AWAITING_CONFIG' }))
+            }
+            if (bent.hangPeerKey && url.includes('/tunnel/peer-key')) {
+                const signal = init!.signal!
+                return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+            }
+            return fetch(input, init)
+        }
+        return { bent, app: new FakeSetupApp('dp-a', dpA, bma.url, fetchImpl) }
+    }
+
+    const brokerWith = async (app: FakeSetupApp, r: RunningTunnel, options: BrokerOptions = {}) => {
+        const request = sideRequest(`study-${uuidv4()}`, 'source')
+        expect((await app.provision(r.baseUrl, request)).configureStatus).toBe(200)
+        const broker = app.broker(r.baseUrl, request, {
+            pollMs: 25,
+            statusIntervalMs: 200,
+            onEvent: (event, fields) => events.push({ event, fields }),
+            ...options,
+        })
+        brokers.push(broker)
+        return broker
+    }
+
+    const failed = (step: string) => () =>
+        events.some((e) => e.event === 'broker.request_failed' && e.fields.step === step) ? true : undefined
+
+    it(
+        'still forwards an unsent terminal report after a fresh tunnel has replaced the one it served',
+        { timeout: 20_000 },
+        async () => {
+            const { bent, app } = bendable()
+            const source = await tunnel()
+            const broker = await brokerWith(app, source)
+            await until(() => (bma.reports.length > 0 ? true : undefined), 5000, 'a first report')
+            bma.failNext('/tunnel/status', 5)
+            source.tunnel.lifecycle.fail('ERRORED', 'test-induced failure')
+            // the broker has the terminal report in hand, and its first forward of it fails
+            await source.tunnel.control!.finalRead()
+            const failures = () => events.filter((e) => e.event === 'broker.request_failed').length
+            const before = failures()
+            await until(() => (failures() > before ? true : undefined), 5000, 'a failed forward')
+            bent.replaced = true
+            expect(await broker.done).toEqual({ reason: 'terminal', state: 'ERRORED' })
+            expect(bma.reports.at(-1)).toMatchObject({ reason: 'terminal', state: 'ERRORED' })
+        },
+    )
+
+    it('ends when the tunnel it served answers as unconfigured', { timeout: 20_000 }, async () => {
+        const { bent, app } = bendable()
+        const source = await tunnel()
+        const broker = await brokerWith(app, source)
+        await until(() => (bma.reports.length > 0 ? true : undefined), 5000, 'a first report')
+        bent.replaced = true
+        expect(await broker.done).toEqual({ reason: 'tunnel_gone' })
+    })
+
+    it(
+        'bounds every request, so a Management App that never answers does not stall status',
+        { timeout: 20_000 },
+        async () => {
+            const { bent, app } = bendable()
+            bent.hangPeerKey = true
+            const source = await tunnel()
+            await brokerWith(app, source, { requestTimeoutMs: 100 })
+            await until(failed('peer-key'), 5000, 'the hung call to time out')
+            const before = bma.reports.length
+            await until(() => (bma.reports.length > before ? true : undefined), 5000, 'status still forwarded')
+        },
+    )
+
+    it('acknowledges a forwarded flag, so it is forwarded once', { timeout: 20_000 }, async () => {
+        const { source } = await provisionPair()
+        await until(
+            () => (source.tunnel.control!.readStatus().report!.reason === 'interval' ? true : undefined),
+            5000,
+            'the CHANNEL_UP flag acknowledged',
+        )
+        const sent = bma.reports.filter((r) => r.role === 'source' && r.reason === 'transition')
+        expect(sent).toHaveLength(1)
     })
 })

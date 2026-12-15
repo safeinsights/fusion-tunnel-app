@@ -66,7 +66,9 @@ export const startTunnel = async (
         ...options.env,
     })
     const tunnel = createTunnel(config, options.deps)
-    const port = await listen(tunnel.server, 0)
+    // Loopback only, like the fakes: a wildcard bind can be given a port that another test worker's
+    // loopback server already holds, and requests to 127.0.0.1 then reach that server instead.
+    const port = await listen(tunnel.server, 0, '127.0.0.1')
     return { tunnel, baseUrl: `http://127.0.0.1:${port}`, close: () => close(tunnel.server) }
 }
 

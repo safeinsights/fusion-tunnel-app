@@ -11,6 +11,7 @@ import { PeerKeyResponseSchema, StatusReportSchema } from '@/schemas/bma'
 //   POST /local/relay-token  a replacement relay token, ahead of the current one's expiry
 //   GET  /local/status       the content-free status report to forward to the Management App, plus
 //                            what the tunnel needs from the Setup App next
+//   POST /local/status/ack   the flagged report with this `reportSeq` has been forwarded
 //
 // The tunnel trusts none of it for authenticity: a blob is verified against the pinned peer-org key
 // whatever carried it, and a token is only ever presented to the relay, which verifies it.
@@ -27,7 +28,10 @@ export const PeerKeyDeliveryResponseSchema = z.object({
 })
 export type PeerKeyDeliveryResponse = z.infer<typeof PeerKeyDeliveryResponseSchema>
 
-/** POST /local/relay-token. The token must be for the session and role this tunnel was configured with. */
+/**
+ * POST /local/relay-token. The token must be for the session, role and key fingerprint of this
+ * tunnel, unexpired, and not expire before the one it replaces (409 otherwise).
+ */
 export const RelayTokenDeliverySchema = z.object({ relayToken: z.string().min(1).max(8192) })
 export type RelayTokenDelivery = z.infer<typeof RelayTokenDeliverySchema>
 
@@ -36,13 +40,16 @@ export type RelayTokenDeliveryResponse = z.infer<typeof RelayTokenDeliveryRespon
 
 /**
  * GET /local/status. Strict, like the report it carries: nothing here can hold payload content.
- * `report.reason` other than `interval` means "forward this one now": reading it clears the flag,
- * except `terminal`, which stays.
+ * `report.reason` other than `interval` means "forward this one now". It comes with a `reportSeq`
+ * and is offered again on every read, with current counters, until that number is acknowledged on
+ * POST /local/status/ack. `terminal` and `shutdown` are final and stay whatever is acknowledged.
  */
 export const LocalStatusResponseSchema = z.strictObject({
     state: z.enum(STATES),
     /** Absent until the tunnel is configured. */
     report: StatusReportSchema.optional(),
+    /** Present while `report.reason` is flagged; the number to acknowledge once it is forwarded. */
+    reportSeq: z.int().positive().optional(),
     /**
      * The attention flag (v2 §17.4 b): the tunnel cannot proceed until it is handed the peer's key
      * at this directory generation or newer. 1 before the first key; last + 1 after a peer restart.
@@ -52,3 +59,7 @@ export const LocalStatusResponseSchema = z.strictObject({
     relayTokenExpiresAt: z.iso.datetime().optional(),
 })
 export type LocalStatusResponse = z.infer<typeof LocalStatusResponseSchema>
+
+/** POST /local/status/ack. Idempotent; an older or unknown number changes nothing. */
+export const StatusAckSchema = z.object({ reportSeq: z.int().positive() })
+export type StatusAck = z.infer<typeof StatusAckSchema>

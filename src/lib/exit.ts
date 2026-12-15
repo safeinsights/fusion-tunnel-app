@@ -23,21 +23,30 @@ export type ExitPolicyOptions = {
     exit: (code: number) => void
     /** Keep the local API up this long after the terminal state so the RC can read the terminal body. */
     graceMs: number
-    /** How long to wait for the Setup App to read the terminal status before giving up on it. */
+    /**
+     * How long to wait for the Setup App to read the final status before giving up on it. It has to
+     * cover the Setup App's poll interval plus one slow Management App call, or the report is lost.
+     */
     reportTimeoutMs?: number
     sleep?: (ms: number) => Promise<void>
 }
 
 export type ExitPolicy = {
-    /** Graceful stop on SIGTERM/SIGINT (the Setup App sent it, so there is nothing to report): exit 0. */
+    /**
+     * Graceful stop on SIGTERM/SIGINT: exit 0. The signal may be the platform replacing the task
+     * rather than the Setup App, so a last `shutdown` report is held out first.
+     */
     shutdown(signal: string): Promise<void>
     uninstall(): void
 }
+
+const SHUTDOWN_REPORT_MAX_MS = 10_000
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref())
 
 export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): ExitPolicy => {
     const sleep = options.sleep ?? defaultSleep
+    const reportTimeoutMs = options.reportTimeoutMs ?? 30_000
     let exiting = false
 
     const finish = async (code: number, reason: string): Promise<void> => {
@@ -46,7 +55,7 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
         log.info('tunnel.exiting', { code, reason, state: tunnel.lifecycle.state })
         // Let a Setup App that is collecting status read the terminal report before the API goes away.
         const control = tunnel.control
-        if (control?.hasReader) await Promise.race([control.terminalRead(), sleep(options.reportTimeoutMs ?? 5_000)])
+        if (control?.hasReader) await Promise.race([control.finalRead(), sleep(reportTimeoutMs)])
         await sleep(options.graceMs)
         tunnel.stop()
         await close(tunnel.server).catch(() => undefined)
@@ -63,6 +72,12 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
             if (exiting) return
             exiting = true
             log.info('tunnel.shutdown', { signal, state: tunnel.lifecycle.state })
+            // Bounded well inside a container stop timeout (ECS: 30 s before SIGKILL).
+            const control = tunnel.control
+            if (control?.hasReader && !tunnel.lifecycle.isTerminal()) {
+                control.flagShutdown()
+                await Promise.race([control.finalRead(), sleep(Math.min(reportTimeoutMs, SHUTDOWN_REPORT_MAX_MS))])
+            }
             tunnel.stop()
             await close(tunnel.server).catch(() => undefined)
             options.exit(0)

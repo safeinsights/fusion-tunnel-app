@@ -157,7 +157,7 @@ export const StatusReportSchema = z.strictObject({
     peerKeyRejected: z.boolean(),
     terminal: z.strictObject({ code: TerminalCodeSchema, reason: z.string().max(256) }).optional(),
     /** Why the tunnel flagged this read: nothing new, a cap nearly spent, a state change, or the end of the leg. */
-    reason: z.enum(['interval', 'near_limit', 'transition', 'terminal']),
+    reason: z.enum(['interval', 'near_limit', 'transition', 'terminal', 'shutdown']),
     reportedAt: z.iso.datetime(),
 })
 export type StatusReport = z.infer<typeof StatusReportSchema>

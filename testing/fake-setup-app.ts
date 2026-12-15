@@ -63,15 +63,23 @@ export type BrokerOptions = {
     tokenRefreshLeadMs?: number
     /** Give up once the tunnel has been unreachable for this many consecutive polls. */
     maxUnreachablePolls?: number
+    /**
+     * Bound on every request the broker makes. The steps of a poll run one after another, so a call
+     * left to hang would hold up token refresh and status with it.
+     */
+    requestTimeoutMs?: number
     /** One call per broker action or failure; content-free. */
     onEvent?: (event: string, fields: Record<string, unknown>) => void
 }
 
-export type BrokerEnd = { reason: 'terminal' | 'stopped' | 'tunnel_gone'; state?: TunnelState }
+export type BrokerEnd = { reason: 'terminal' | 'shutdown' | 'stopped' | 'tunnel_gone'; state?: TunnelState }
 
 export type Broker = {
     stop(): void
-    /** Resolves when the terminal report has been forwarded, the tunnel is gone, or stop() was called. */
+    /**
+     * Resolves when the terminal report has been forwarded, the tunnel was stopped (`shutdown`: its
+     * last report forwarded) or is gone or replaced, or stop() was called.
+     */
     done: Promise<BrokerEnd>
 }
 
@@ -80,6 +88,7 @@ export const BROKER_DEFAULTS = Object.freeze({
     statusIntervalMs: 60_000,
     tokenRefreshLeadMs: 120_000,
     maxUnreachablePolls: 10,
+    requestTimeoutMs: 5_000,
 })
 
 export class FakeSetupApp {
@@ -187,6 +196,7 @@ export class FakeSetupApp {
                 method,
                 headers: { ...provisionAuth, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
                 body: body !== undefined ? JSON.stringify(body) : undefined,
+                signal: AbortSignal.timeout(tuning.requestTimeoutMs),
             })
 
         let stopped = false
@@ -206,8 +216,16 @@ export class FakeSetupApp {
         let deliveredGeneration = 0
         let unreachable = 0
         let lastForwardAt = 0
-        /** A flagged report whose forward failed; retried until it is replaced or sent. */
-        let unsent: StatusReport | undefined
+        /** Whether this tunnel has ever answered as configured; one that stops doing so was replaced. */
+        let sawConfigured = false
+        let replaced = false
+        /** Polls spent retrying a last report after the tunnel went away. */
+        let orphanedPolls = 0
+        /** A flagged report not yet forwarded. Kept across polls, and after the tunnel is gone. */
+        let unsent: { report: StatusReport; seq?: number } | undefined
+        /** The flag last forwarded: the tunnel offers it again until the acknowledgement lands. */
+        let forwardedSeq: number | undefined
+        let unacked: number | undefined
 
         const brokerPeerKey = async (status: LocalStatusResponse): Promise<void> => {
             // Until the channel is up the peer may re-provision without any presence change reaching the
@@ -215,49 +233,50 @@ export class FakeSetupApp {
             const settled = status.state === 'CHANNEL_UP' || status.state === 'CLOSING'
             if (status.awaitingPeerGeneration === undefined && settled) return
             const params = new URLSearchParams({ studyId: request.studyId, legId: request.legId })
-            const res = await this.bma('GET', `/tunnel/peer-key?${params}`)
+            const res = await this.bma('GET', `/tunnel/peer-key?${params}`, undefined, tuning.requestTimeoutMs)
             if (res.status === 204) return
             if (res.status !== 200) throw new Error(`peer-key returned ${res.status}`)
             const blob = PeerKeyResponseSchema.parse(await res.json())
             if (blob.generation <= deliveredGeneration) return
             if (status.awaitingPeerGeneration !== undefined && blob.generation < status.awaitingPeerGeneration) return
             const delivered = await local('POST', '/local/peer-key', blob)
-            // A rejected blob is not offered again: the directory has to publish a newer one.
-            if (delivered.status === 200 || delivered.status === 409 || delivered.status === 422) {
-                deliveredGeneration = blob.generation
-            }
+            const refusal =
+                delivered.status === 409
+                    ? ((await delivered.json().catch(() => ({}))) as { reason?: string }).reason
+                    : undefined
+            // A rejected blob is not offered again: the directory has to publish a newer one. One the
+            // tunnel merely had no use for yet (channel up, no restart signalled) may be asked for later.
+            const final = delivered.status === 200 || delivered.status === 422 || delivered.status === 409
+            if (final && refusal !== 'not_awaiting') deliveredGeneration = blob.generation
             emit(delivered.status === 200 ? 'broker.peer_key_delivered' : 'broker.peer_key_refused', {
                 legId: request.legId,
                 generation: blob.generation,
                 status: delivered.status,
+                ...(refusal ? { reason: refusal } : {}),
             })
         }
 
         const brokerRelayToken = async (status: LocalStatusResponse): Promise<void> => {
             if (!status.relayTokenExpiresAt) return
             if (Date.parse(status.relayTokenExpiresAt) - tuning.tokenRefreshLeadMs > Date.now()) return
-            const session = await this.relaySession(request)
+            const session = await this.relaySession(request, tuning.requestTimeoutMs)
             const delivered = await local('POST', '/local/relay-token', { relayToken: session.relayToken })
             if (delivered.status !== 200) throw new Error(`relay-token delivery returned ${delivered.status}`)
             emit('broker.relay_token_delivered', { legId: request.legId, expiresAt: session.relayTokenExpiresAt })
         }
 
-        const forward = async (report: StatusReport): Promise<boolean> => {
-            const res = await this.bma('POST', '/tunnel/status', report)
+        const forward = async (report: StatusReport): Promise<void> => {
+            const res = await this.bma('POST', '/tunnel/status', report, tuning.requestTimeoutMs)
             if (res.status >= 300) throw new Error(`status returned ${res.status}`)
             lastForwardAt = Date.now()
             emit('broker.status_forwarded', { legId: request.legId, state: report.state, reason: report.reason })
-            return true
         }
 
-        const brokerStatus = async (status: LocalStatusResponse): Promise<void> => {
-            const report = status.report!
-            if (report.reason !== 'interval') unsent = report
-            else if (!unsent && Date.now() - lastForwardAt < tuning.statusIntervalMs) return
-            // A fresher flagged report supersedes a stale unsent one; an unflagged read never does.
-            const toSend = report.reason !== 'interval' ? report : (unsent ?? report)
-            await forward(toSend)
-            if (unsent === toSend) unsent = undefined
+        const acknowledge = async (): Promise<void> => {
+            if (unacked === undefined) return
+            const res = await local('POST', '/local/status/ack', { reportSeq: unacked })
+            if (res.status !== 200) throw new Error(`status ack returned ${res.status}`)
+            unacked = undefined
         }
 
         const attempt = async (step: string, fn: () => Promise<void>): Promise<void> => {
@@ -287,28 +306,45 @@ export class FakeSetupApp {
                     step: 'local-status',
                     error: error instanceof Error ? error.message : String(error),
                 })
-                // The tunnel exited before its last flagged report got through: still deliver it.
-                const leftover = unsent
-                if (leftover) {
-                    await attempt('status', async () => {
-                        await forward(leftover)
-                        unsent = undefined
-                    })
-                    if (!unsent && leftover.terminal) return end({ reason: 'terminal', state: leftover.state })
-                }
-                if (unreachable >= tuning.maxUnreachablePolls) return end({ reason: 'tunnel_gone' })
             }
             if (stopped) return
-            if (status?.report) {
-                const terminal = TERMINAL_STATES.has(status.state)
-                if (!terminal) {
+            // The tunnel this broker was serving is gone and a fresh, unconfigured one answers in its place.
+            if (sawConfigured && status !== undefined && !status.report) replaced = true
+            const report = status?.report
+            if (status && report && !replaced) {
+                sawConfigured = true
+                if (!TERMINAL_STATES.has(status.state)) {
                     await attempt('peer-key', () => brokerPeerKey(status))
                     await attempt('relay-token', () => brokerRelayToken(status))
                 }
-                await attempt('status', () => brokerStatus(status))
-                // The terminal flag is sticky on the tunnel, so a failed forward is retried next poll.
-                if (terminal && !unsent) return end({ reason: 'terminal', state: status.state })
+                // A flag already forwarded keeps coming back until the acknowledgement lands; it is
+                // not news. A fresher flagged report replaces an unsent one; an unflagged read never does.
+                const flagged = report.reason !== 'interval' && status.reportSeq !== forwardedSeq
+                if (flagged) unsent = { report, seq: status.reportSeq }
+                else if (!unsent && Date.now() - lastForwardAt >= tuning.statusIntervalMs) {
+                    await attempt('status', () => forward(report))
+                }
             }
+            // Every poll, whatever the read did: the tunnel may be gone and this its last report.
+            if (unsent) {
+                const sending = unsent
+                await attempt('status', async () => {
+                    await forward(sending.report)
+                    if (unsent === sending) unsent = undefined
+                    forwardedSeq = sending.seq
+                    unacked = sending.seq
+                })
+                if (unsent !== sending) {
+                    if (sending.report.terminal) return end({ reason: 'terminal', state: sending.report.state })
+                    if (sending.report.reason === 'shutdown')
+                        return end({ reason: 'shutdown', state: sending.report.state })
+                }
+            }
+            if (replaced || unreachable >= tuning.maxUnreachablePolls) {
+                // Its last flagged report outlives the tunnel: keep offering it for as long again.
+                if (!unsent || ++orphanedPolls >= tuning.maxUnreachablePolls) return end({ reason: 'tunnel_gone' })
+            }
+            if (status?.report && !replaced) await attempt('status-ack', acknowledge)
             if (!stopped) timer = setTimeout(() => void tick(), tuning.pollMs)
         }
         void tick()
@@ -323,6 +359,7 @@ export class FakeSetupApp {
 
     private async relaySession(
         request: Pick<ProvisionRequest, 'studyId' | 'jobId' | 'legId' | 'role' | 'peerOrgSlug'>,
+        timeoutMs?: number,
     ) {
         const params = new URLSearchParams({
             legId: request.legId,
@@ -331,12 +368,17 @@ export class FakeSetupApp {
             role: request.role,
             peerOrgSlug: request.peerOrgSlug,
         })
-        const res = await this.bma('GET', `/tunnel/relay-session?${params}`)
+        const res = await this.bma('GET', `/tunnel/relay-session?${params}`, undefined, timeoutMs)
         if (res.status !== 200) throw new Error(`relay-session: ${res.status} ${await res.text()}`)
         return RelaySessionResponseSchema.parse(await res.json())
     }
 
-    private bma(method: string, path: string, body?: unknown): Promise<Response> {
+    private bma(
+        method: string,
+        path: string,
+        body?: unknown,
+        timeoutMs: number = BROKER_DEFAULTS.requestTimeoutMs,
+    ): Promise<Response> {
         return this.fetchImpl(`${this.bmaUrl}${path}`, {
             method,
             headers: {
@@ -345,6 +387,7 @@ export class FakeSetupApp {
                 ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
             },
             body: body !== undefined ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(timeoutMs),
         })
     }
 }

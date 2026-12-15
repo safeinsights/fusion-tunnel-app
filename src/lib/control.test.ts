@@ -39,6 +39,12 @@ const peerBlob = (generation: number, identity: Identity = createIdentity(), key
     }).toString('base64url'),
 })
 
+// From PEER_KEY_VERIFIED (a key was delivered) to a channel that is up.
+const up = (tunnel: RunningTunnel['tunnel']) => {
+    tunnel.lifecycle.transition('RELAY_ATTACHED', 'test harness')
+    tunnel.lifecycle.transition('CHANNEL_UP', 'test harness')
+}
+
 describe('brokered local routes', () => {
     let running: RunningTunnel
 
@@ -142,7 +148,14 @@ describe('brokered local routes', () => {
     it('swaps in a replacement relay token for its own session and role only', async () => {
         const { setup, tunnel } = await start()
         const identity = tunnel.identity
-        const mint = (overrides: { relaySessionId?: string; role?: 'source' | 'destination' } = {}) =>
+        const mint = (
+            overrides: {
+                relaySessionId?: string
+                role?: 'source' | 'destination'
+                fingerprint?: string
+                expiresInS?: number
+            } = {},
+        ) =>
             mintRelayToken({
                 relaySessionId: 'relay-session-1',
                 role: 'destination',
@@ -166,20 +179,76 @@ describe('brokered local routes', () => {
             const res = await setup.post('/local/relay-token', { relayToken: wrong })
             expect(res.status).toBe(409)
         }
+        // one the relay would refuse, or that would shorten what the tunnel holds, never replaces a good one
+        const previousLaunch = createIdentity().fingerprint
+        for (const [wrong, reason] of [
+            [mint({ fingerprint: previousLaunch }), 'mismatch'],
+            [mint({ expiresInS: -5 }), 'expired'],
+            [mint({ expiresInS: 60 }), 'older'],
+        ] as const) {
+            const res = await setup.post('/local/relay-token', { relayToken: wrong })
+            expect(res.status).toBe(409)
+            expect(res.body.reason).toBe(reason)
+        }
         expect((await setup.post('/local/relay-token', { relayToken: 'not-a-jwt' })).status).toBe(400)
         expect((await setup.post('/local/relay-token', {})).status).toBe(400)
         expect(tunnel.control!.currentRelayToken()).toBe(token)
     })
 
-    it('flags a transition once, keeps the terminal flag, and refuses deliveries after the end', async () => {
+    it('ignores a stale PEER frame for a key already replaced, and stops asking once the channel is up', async () => {
+        const { setup, tunnel } = await start()
+        const first = createIdentity()
+        await setup.post('/local/peer-key', peerBlob(1, first))
+        await setup.post('/local/peer-key', peerBlob(2))
+        // the relay still shows the peer's previous socket
+        tunnel.control!.peerRejoined(first.fingerprint)
+        expect((await setup.get('/local/status')).body).not.toHaveProperty('awaitingPeerGeneration')
+
+        tunnel.control!.peerRejoined(createIdentity().fingerprint)
+        expect((await setup.get('/local/status')).body.awaitingPeerGeneration).toBe(3)
+        up(tunnel)
+        expect((await setup.get('/local/status')).body).not.toHaveProperty('awaitingPeerGeneration')
+    })
+
+    it('with the channel up or closing, takes a newer key only after the relay signalled a peer restart', async () => {
+        const { setup, tunnel } = await start()
+        await setup.post('/local/peer-key', peerBlob(1))
+        const held = tunnel.channel!.verifiedPeer
+        up(tunnel)
+        for (const state of ['CHANNEL_UP', 'CLOSING'] as const) {
+            if (state === 'CLOSING') tunnel.lifecycle.transition('CLOSING', 'test')
+            const res = await setup.post('/local/peer-key', peerBlob(2))
+            expect(res.status).toBe(409)
+            expect(res.body.reason).toBe('not_awaiting')
+            expect(tunnel.channel!.verifiedPeer).toBe(held)
+        }
+        tunnel.control!.peerRejoined(createIdentity().fingerprint)
+        expect((await setup.post('/local/peer-key', peerBlob(2))).body).toMatchObject({ accepted: true, generation: 2 })
+    })
+
+    it('offers a flagged report until it is acknowledged, keeps the terminal flag, and refuses deliveries after the end', async () => {
         const { setup, tunnel } = await start()
         await setup.get('/local/status')
         driveToChannelUp(tunnel)
-        expect((await setup.get('/local/status')).body.report).toMatchObject({
-            state: 'CHANNEL_UP',
-            reason: 'transition',
+        // a read whose answer is lost, or one by somebody else, does not consume the flag
+        const offered = (await setup.get('/local/status')).body
+        expect(offered.report).toMatchObject({ state: 'CHANNEL_UP', reason: 'transition' })
+        expect((await setup.get('/local/status')).body).toMatchObject({
+            reportSeq: offered.reportSeq,
+            report: { reason: 'transition' },
         })
-        expect((await setup.get('/local/status')).body.report.reason).toBe('interval')
+        // a newer flag is not cleared by the acknowledgement of an older one
+        tunnel.lifecycle.transition('CLOSING', 'test')
+        const newer = (await setup.get('/local/status')).body
+        expect(newer.reportSeq).toBeGreaterThan(offered.reportSeq)
+        expect((await setup.post('/local/status/ack', { reportSeq: offered.reportSeq })).status).toBe(200)
+        expect((await setup.get('/local/status')).body.report.reason).toBe('transition')
+        await setup.post('/local/status/ack', { reportSeq: newer.reportSeq })
+        const cleared = (await setup.get('/local/status')).body
+        expect(cleared.report.reason).toBe('interval')
+        expect(cleared).not.toHaveProperty('reportSeq')
+        expect((await setup.post('/local/status/ack', {})).status).toBe(400)
+        expect((await api(running.baseUrl).post('/local/status/ack', { reportSeq: 1 })).status).toBe(401)
 
         tunnel.lifecycle.fail('ERRORED', 'test-induced failure')
         for (let i = 0; i < 2; i++) {
@@ -190,6 +259,7 @@ describe('brokered local routes', () => {
                 terminal: { code: 'SESSION_ERRORED', reason: 'test-induced failure' },
             })
             expect(status).not.toHaveProperty('awaitingPeerGeneration')
+            await setup.post('/local/status/ack', { reportSeq: status.reportSeq })
         }
         expect((await setup.post('/local/peer-key', peerBlob(9))).status).toBe(409)
         expect((await setup.post('/local/relay-token', { relayToken: 'x.y.z' })).status).toBe(409)
@@ -206,5 +276,28 @@ describe('brokered local routes', () => {
         expect((await setup.get('/local/status')).body.report.reason).toBe('terminal')
         await new Promise((r) => setTimeout(r, 80))
         expect(exits).toEqual([1])
+    })
+
+    it('on a stop signal, holds out a shutdown report for the Setup App before exiting 0', async () => {
+        const { setup, tunnel } = await start()
+        await setup.get('/local/status')
+        const exits: number[] = []
+        const policy = installExitPolicy(tunnel, { exit: (c) => exits.push(c), graceMs: 5, reportTimeoutMs: 10_000 })
+        const stopping = policy.shutdown('SIGTERM')
+        await new Promise((r) => setTimeout(r, 80))
+        expect(exits).toEqual([])
+        const status = (await setup.get('/local/status')).body
+        expect(status.report).toMatchObject({ state: 'CONFIGURED', reason: 'shutdown' })
+        expect(StatusReportSchema.safeParse(status.report).success).toBe(true)
+        await stopping
+        expect(exits).toEqual([0])
+    })
+
+    it('does not wait on a stop signal when nothing has been reading status', async () => {
+        const { tunnel } = await start()
+        const exits: number[] = []
+        const policy = installExitPolicy(tunnel, { exit: (c) => exits.push(c), graceMs: 5, reportTimeoutMs: 10_000 })
+        await policy.shutdown('SIGTERM')
+        expect(exits).toEqual([0])
     })
 })

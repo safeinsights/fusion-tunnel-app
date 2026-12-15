@@ -32,11 +32,17 @@ export interface ControlEvents {
 }
 
 export type PeerKeyOutcome =
-    { ok: true; accepted: boolean; generation: number } | { ok: false; reason: PeerKeyRejection }
+    { ok: true; accepted: boolean; generation: number } | { ok: false; reason: PeerKeyRejection | 'not_awaiting' }
 
-export type RelayTokenOutcome = { ok: true; expiresAt: string } | { ok: false; reason: 'undecodable' | 'mismatch' }
+export type RelayTokenOutcome =
+    { ok: true; expiresAt: string } | { ok: false; reason: 'undecodable' | 'mismatch' | 'expired' | 'older' }
 
-type RelayTokenView = { relaySessionId?: unknown; role?: unknown; exp?: unknown }
+type RelayTokenView = { relaySessionId?: unknown; role?: unknown; fingerprint?: unknown; exp?: unknown }
+
+type FlagReason = Exclude<StatusReport['reason'], 'interval'>
+
+// A final report stays flagged until the process is gone; the others are cleared by an acknowledgement.
+const FINAL_REASONS: ReadonlySet<FlagReason> = new Set(['terminal', 'shutdown'])
 
 // The tunnel carries the relay token and never verifies it; it reads the claims only to refuse one
 // meant for another session and to tell the Setup App when the one it holds expires.
@@ -45,26 +51,34 @@ const decodeRelayToken = (token: string): RelayTokenView | undefined => {
     return decoded && typeof decoded === 'object' ? (decoded as RelayTokenView) : undefined
 }
 
-const expiryOf = (token: string): string | undefined => {
+const expOf = (token: string): number | undefined => {
     const exp = decodeRelayToken(token)?.exp
-    return typeof exp === 'number' ? new Date(exp * 1000).toISOString() : undefined
+    return typeof exp === 'number' ? exp : undefined
+}
+
+const expiryOf = (token: string): string | undefined => {
+    const exp = expOf(token)
+    return exp === undefined ? undefined : new Date(exp * 1000).toISOString()
 }
 
 export class Control extends EventEmitter<ControlEvents> {
     private relayToken: string
     private lastSeenGeneration: number | undefined
     private lastSeenFingerprint: string | undefined
+    /** Fingerprints of peer keys a newer generation has replaced: a PEER frame naming one is a stale socket. */
+    private readonly supersededFingerprints = new Set<string>()
     private awaiting: number | undefined = 1
     private rejected = false
-    private pending: Exclude<StatusReport['reason'], 'interval'> | undefined
+    private pending: { reason: FlagReason; seq: number } | undefined
+    private seq = 0
     private reads = 0
     private messagesSent = 0
     private messagesAcked = 0
     private messagesReceived = 0
     private readonly now: () => number
-    private terminalReadDone!: () => void
-    private readonly terminalReadPromise = new Promise<void>((resolve) => {
-        this.terminalReadDone = resolve
+    private finalReadDone!: () => void
+    private readonly finalReadPromise = new Promise<void>((resolve) => {
+        this.finalReadDone = resolve
     })
 
     constructor(private readonly deps: ControlDeps) {
@@ -83,14 +97,29 @@ export class Control extends EventEmitter<ControlEvents> {
             }
         })
         this.deps.lifecycle.onTransition((transition) => {
-            if (this.deps.lifecycle.isTerminal()) this.flag('terminal')
-            else if (transition.to === 'CHANNEL_UP' || transition.to === 'CLOSING') this.flag('transition')
+            if (this.deps.lifecycle.isTerminal()) return this.flag('terminal')
+            // A channel that is up needs no key, whatever a stale PEER frame asked for on the way.
+            if (transition.to === 'CHANNEL_UP') this.awaiting = undefined
+            if (transition.to === 'CHANNEL_UP' || transition.to === 'CLOSING') this.flag('transition')
         })
     }
 
-    // 'terminal' is never displaced; otherwise the latest flag wins until the Setup App reads it.
-    private flag(reason: Exclude<StatusReport['reason'], 'interval'>): void {
-        if (this.pending !== 'terminal') this.pending = reason
+    // 'terminal' is never displaced and 'shutdown' only by it; otherwise the latest flag wins. Every
+    // flag gets a new sequence number, so an acknowledgement of an older one cannot clear it.
+    private flag(reason: FlagReason): void {
+        if (this.pending?.reason === 'terminal') return
+        if (this.pending?.reason === 'shutdown' && reason !== 'terminal') return
+        this.pending = { reason, seq: ++this.seq }
+    }
+
+    /** The process was told to stop: hold out a last report so the counters since the previous one survive. */
+    flagShutdown(): void {
+        this.flag('shutdown')
+    }
+
+    /** The Setup App forwarded the flagged report with this sequence number; a final one stays. */
+    acknowledge(seq: number): void {
+        if (this.pending?.seq === seq && !FINAL_REASONS.has(this.pending.reason)) this.pending = undefined
     }
 
     /** The current relay token — the relay client's token provider. */
@@ -111,9 +140,9 @@ export class Control extends EventEmitter<ControlEvents> {
         return this.reads > 0
     }
 
-    /** Resolves once a status read has returned the terminal report. */
-    terminalRead(): Promise<void> {
-        return this.terminalReadPromise
+    /** Resolves once a status read has returned a final (terminal or shutdown) report. */
+    finalRead(): Promise<void> {
+        return this.finalReadPromise
     }
 
     // ---- relay token ---------------------------------------------------------------------
@@ -122,11 +151,20 @@ export class Control extends EventEmitter<ControlEvents> {
         const claims = decodeRelayToken(token)
         const expiresAt = expiryOf(token)
         if (!claims || !expiresAt) return { ok: false, reason: 'undecodable' }
-        const { bundle } = this.deps
-        if (claims.relaySessionId !== bundle.relay.sessionId || claims.role !== bundle.role) {
+        const { bundle, identity } = this.deps
+        // The relay binds a token to one tunnel identity, so one minted for an earlier launch of this
+        // leg would be refused there; holding it would fail the next reconnect.
+        if (
+            claims.relaySessionId !== bundle.relay.sessionId ||
+            claims.role !== bundle.role ||
+            claims.fingerprint !== identity.fingerprint
+        ) {
             log.warn('control.relay_token_mismatch', { legId: bundle.legId })
             return { ok: false, reason: 'mismatch' }
         }
+        const exp = claims.exp as number
+        if (exp * 1000 <= this.now()) return { ok: false, reason: 'expired' }
+        if (exp < (expOf(this.relayToken) ?? 0)) return { ok: false, reason: 'older' }
         this.relayToken = token
         log.info('control.relay_token_replaced', { legId: bundle.legId, expiresAt })
         return { ok: true, expiresAt }
@@ -135,7 +173,9 @@ export class Control extends EventEmitter<ControlEvents> {
     // ---- peer key ------------------------------------------------------------------------
 
     /** The peer restarted: its new key has a higher directory generation, and we need it. */
-    peerRejoined(): void {
+    peerRejoined(fingerprint?: string): void {
+        // The relay still showing the peer's previous socket, after its newer key was already delivered.
+        if (fingerprint && this.supersededFingerprints.has(fingerprint)) return
         this.awaiting = (this.lastSeenGeneration ?? 0) + 1
         log.info('control.awaiting_peer_key', { legId: this.deps.bundle.legId, generation: this.awaiting })
     }
@@ -145,6 +185,13 @@ export class Control extends EventEmitter<ControlEvents> {
         // The same blob again: the Setup App retried, or restarted and re-delivered.
         if (blob.generation === this.lastSeenGeneration && blob.fingerprint === this.lastSeenFingerprint) {
             return { ok: true, accepted: false, generation: blob.generation }
+        }
+        // Accepting a key replaces the Noise session. With a live or closing channel that is only
+        // right when the relay has said the peer restarted; an unasked-for key would cut the session
+        // (and an authenticated CLOSE in flight) with no change of state.
+        const state = this.deps.lifecycle.state
+        if ((state === 'CHANNEL_UP' || state === 'CLOSING') && this.awaiting === undefined) {
+            return { ok: false, reason: 'not_awaiting' }
         }
         const verdict = verifyPeerKey(blob, {
             bundle,
@@ -165,6 +212,7 @@ export class Control extends EventEmitter<ControlEvents> {
             }
             return verdict
         }
+        if (this.lastSeenFingerprint) this.supersededFingerprints.add(this.lastSeenFingerprint)
         this.lastSeenGeneration = verdict.peer.generation
         this.lastSeenFingerprint = verdict.peer.fingerprint
         this.rejected = false
@@ -209,21 +257,25 @@ export class Control extends EventEmitter<ControlEvents> {
         }
     }
 
-    /** What GET /local/status answers. Reading it hands over (and clears) any non-terminal flag. */
+    /**
+     * What GET /local/status answers. A flagged report is offered on every read, under the same
+     * `reportSeq`, until the Setup App acknowledges it: a read whose response was lost, or one by
+     * something other than the broker, does not consume it.
+     */
     readStatus(): LocalStatusResponse {
-        const reason = this.pending ?? 'interval'
-        if (this.pending !== 'terminal') this.pending = undefined
+        const reason = this.pending?.reason ?? 'interval'
         this.reads++
         const relayTokenExpiresAt = expiryOf(this.relayToken)
         const status: LocalStatusResponse = {
             state: this.deps.lifecycle.state,
             report: this.buildReport(reason),
+            ...(this.pending ? { reportSeq: this.pending.seq } : {}),
             ...(this.awaiting !== undefined && !this.deps.lifecycle.isTerminal()
                 ? { awaitingPeerGeneration: this.awaiting }
                 : {}),
             ...(relayTokenExpiresAt ? { relayTokenExpiresAt } : {}),
         }
-        if (reason === 'terminal') this.terminalReadDone()
+        if (reason !== 'interval' && FINAL_REASONS.has(reason)) this.finalReadDone()
         return status
     }
 }

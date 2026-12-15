@@ -39,6 +39,11 @@ export const TUNING_DEFAULTS = Object.freeze({
     inboxMaxBytes: 64 * 1024 * 1024,
     /** Keep the local API up this long after a terminal state so the RC can read the terminal body. */
     exitGraceMs: 5_000,
+    /**
+     * How long a tunnel that has ended waits for the Setup App to read its final status. Must exceed
+     * the Setup App's poll interval plus its slowest Management App call.
+     */
+    statusHandoverMs: 30_000,
 })
 
 export type Tuning = { -readonly [K in keyof typeof TUNING_DEFAULTS]: number }
@@ -61,6 +66,7 @@ export const TUNING_ENV: Readonly<Record<keyof Tuning, string>> = Object.freeze(
     maxMessageBytes: 'FUSION_MAX_MESSAGE_BYTES',
     inboxMaxBytes: 'FUSION_INBOX_MAX_BYTES',
     exitGraceMs: 'FUSION_EXIT_GRACE_MS',
+    statusHandoverMs: 'FUSION_STATUS_HANDOVER_MS',
 })
 
 type Env = Record<string, string | undefined>

@@ -15,6 +15,7 @@ import { CapsMeter } from '@/reliability/caps'
 import {
     PeerKeyDeliverySchema,
     RelayTokenDeliverySchema,
+    StatusAckSchema,
     type LocalStatusResponse,
     type PeerKeyDeliveryResponse,
     type RelayTokenDeliveryResponse,
@@ -154,7 +155,7 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
             lifecycle.transition('CONFIGURED', 'configuration bundle accepted')
             // Recovery (v2 §8): a peer that rejoined with new keys needs its new directory blob, which
             // only the Setup App can fetch; an initiator that exhausted its handshake attempts cannot come up.
-            channel.on('peerRejoined', () => control?.peerRejoined())
+            channel.on('peerRejoined', (fingerprint) => control?.peerRejoined(fingerprint))
             channel.on('handshakeFailed', (reason) => lifecycle.fail('ERRORED', `handshake: ${reason}`))
             log.info('tunnel.configured', {
                 studyId: next.studyId,
@@ -215,6 +216,14 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
         const body: LocalStatusResponse = control ? control.readStatus() : { state: lifecycle.state }
         return ok(body)
     })
+    router.register('POST', '/local/status/ack', (req) => {
+        const denied = provisioning(req)
+        if (denied) return denied
+        const parsed = parseBody(req, StatusAckSchema)
+        if (!parsed.ok) return parsed.res
+        control?.acknowledge(parsed.data.reportSeq)
+        return ok({ state: lifecycle.state })
+    })
     router.register('POST', '/local/peer-key', (req) => {
         const denied = provisioning(req) ?? brokered()
         if (denied) return denied
@@ -222,9 +231,15 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
         if (!parsed.ok) return parsed.res
         const outcome = control!.deliverPeerKey(parsed.data)
         if (!outcome.ok) {
-            return outcome.reason === 'stale_generation'
-                ? error(409, 'CONFLICT', 'a newer peer key generation is already held', { reason: outcome.reason })
-                : error(422, 'PEER_KEY_REJECTED', 'the peer key failed verification', { reason: outcome.reason })
+            if (outcome.reason === 'stale_generation') {
+                return error(409, 'CONFLICT', 'a newer peer key generation is already held', { reason: outcome.reason })
+            }
+            if (outcome.reason === 'not_awaiting') {
+                return error(409, 'CONFLICT', 'the channel is up and no peer restart has been signalled', {
+                    reason: outcome.reason,
+                })
+            }
+            return error(422, 'PEER_KEY_REJECTED', 'the peer key failed verification', { reason: outcome.reason })
         }
         const body: PeerKeyDeliveryResponse = {
             state: lifecycle.state,
@@ -240,9 +255,14 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
         if (!parsed.ok) return parsed.res
         const outcome = control!.setRelayToken(parsed.data.relayToken)
         if (!outcome.ok) {
-            return outcome.reason === 'mismatch'
-                ? error(409, 'CONFLICT', 'the relay token is for a different session or role')
-                : error(400, 'VALIDATION', 'relayToken is not a JWT with an expiry')
+            if (outcome.reason === 'undecodable')
+                return error(400, 'VALIDATION', 'relayToken is not a JWT with an expiry')
+            const why = {
+                mismatch: 'the relay token is for a different session, role or tunnel identity',
+                expired: 'the relay token has already expired',
+                older: 'the relay token expires before the one already held',
+            }[outcome.reason]
+            return error(409, 'CONFLICT', why, { reason: outcome.reason })
         }
         const body: RelayTokenDeliveryResponse = { relayTokenExpiresAt: outcome.expiresAt }
         return ok(body)
