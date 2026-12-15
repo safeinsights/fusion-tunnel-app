@@ -154,6 +154,7 @@ describe('brokered local routes', () => {
                 role?: 'source' | 'destination'
                 fingerprint?: string
                 expiresInS?: number
+                overrides?: { exp?: number }
             } = {},
         ) =>
             mintRelayToken({
@@ -193,6 +194,12 @@ describe('brokered local routes', () => {
             expect(res.body.reason).toBe(reason)
         }
         expect((await setup.post('/local/relay-token', { relayToken: 'not-a-jwt' })).status).toBe(400)
+        // an expiry no timestamp can hold is not an expiry: refused, and status still answers
+        for (const exp of [1e300, -1, 0]) {
+            const res = await setup.post('/local/relay-token', { relayToken: mint({ overrides: { exp } }) })
+            expect(res.status).toBe(400)
+        }
+        expect((await setup.get('/local/status')).status).toBe(200)
         expect((await setup.post('/local/relay-token', {})).status).toBe(400)
         expect(tunnel.control!.currentRelayToken()).toBe(token)
     })

@@ -48,6 +48,9 @@ type FlagReason = Exclude<StatusReport['reason'], 'interval'>
 // Allowance for the issuer's clock running ahead of this one when judging a token's expiry.
 const TOKEN_CLOCK_SKEW_MS = 60_000
 
+// Latest instant a Date represents, in seconds.
+const MAX_EXP_S = 8.64e12
+
 const FINAL_REASONS: ReadonlySet<FlagReason> = new Set(['terminal', 'shutdown'])
 
 // The tunnel carries the relay token and never verifies it; it reads the claims only to refuse one
@@ -59,7 +62,9 @@ const decodeRelayToken = (token: string): RelayTokenView | undefined => {
 
 const expOf = (token: string): number | undefined => {
     const exp = decodeRelayToken(token)?.exp
-    return typeof exp === 'number' ? exp : undefined
+    // Only an expiry a Date can hold: the claim is unverified, and one beyond that range would throw
+    // when turned into a timestamp for the status body.
+    return typeof exp === 'number' && Number.isFinite(exp) && exp > 0 && exp <= MAX_EXP_S ? exp : undefined
 }
 
 const expiryOf = (token: string): string | undefined => {
