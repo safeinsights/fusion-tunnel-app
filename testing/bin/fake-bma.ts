@@ -52,8 +52,7 @@ const main = async () => {
         }),
     )
     bma.on('peerKeyServed', (legId, forOrg, generation) => line('bma.peer_key_served', { legId, forOrg, generation }))
-    bma.on('relaySessionIssued', (legId, role, caller) => line('bma.relay_session_issued', { legId, role, caller }))
-    bma.on('credentialIssued', (legId, role) => line('bma.credential_issued', { legId, role }))
+    bma.on('relaySessionIssued', (legId, role, orgSlug) => line('bma.relay_session_issued', { legId, role, orgSlug }))
     bma.on('statusReceived', (r) =>
         line('bma.status_received', {
             legId: r.legId,

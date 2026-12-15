@@ -13,19 +13,21 @@ The SafeInsights **Fusion Tunnel App**: a per-study-job, per-leg enclave contain
 One instance serves exactly one source→destination **leg**. At the hub (a SafeInsights-hosted destination enclave) a job runs one instance per Data Partner source as sidecars; the tunnel is not topology-aware beyond carrying `legId`.
 
 1. **Identity.** Fresh X25519 static + Ed25519 proof-of-possession keypairs and a `connectionId` at every launch; private halves never serialize.
-2. **Provisioning** (`GET /local/identity`, `POST /local/configure`, bearer `FUSION_PROVISION_TOKEN`). The Setup App publishes the org-signed key blob and delivers the bundle: relay endpoint/session/token, delegated credential, role, `studyId`/`jobId`/`legId`, session nonce, the pinned peer-org key **for this leg**, the local bearer token, the manifest caps and (on re-provision) `capsConsumed`.
-3. **Peer key.** Polled from the BMA directory (204 until published), verified against the **pinned** org key — never against anything in the directory response — with generation monotonicity (strictly newer after a peer restart).
-4. **Relay + channel.** Outbound WSS, token + PoP challenge, `Noise_IK_25519_ChaChaPoly_BLAKE2b` (destination initiates and pre-shares the source's static; the source compares the destination's static against the pin-verified directory key before message 2). Prologue binds study, session, org slugs, roles, generations and the BMA nonce. The relay tells each side whether the peer is attached and the peer's key fingerprint; a changed fingerprint means the peer restarted and the tunnel re-fetches the key and re-handshakes by itself.
-5. **Local API** (bearer-authenticated): `GET /v1/info`, `POST /v1/request`, `DELETE /v1/request/:correlationId`, `GET /v1/responses/:correlationId`, `GET /v1/messages/next`, `POST /v1/messages`, `POST /v1/complete`. A `200` on a long-poll **is** the acknowledgement; there is no ack route. Direction is structural: a source has no route through which to originate.
-6. **Reliability, owned entirely by the two tunnels.** 32 KiB chunks with AEAD-bound headers, bucketed padding, a bounded plaintext outbox re-encrypted across epochs and retransmitted on a timer (`ERRORED` after `FUSION_MAX_SENDS` or `FUSION_UNACKED_MAX_MS`), end-to-end ACKs, dedup by AEAD-protected `messageId`, NACK-discard, explicit transport counters with a replay window, source-enforced caps on response **and** query plaintext bytes, budget hints, authenticated CLOSE carrying the terminal code, token pre-fetch, content-free status reports. The relay stores nothing: a relay restart is just a reconnect.
+2. **Provisioning** (`GET /local/identity`, `POST /local/configure`, bearer `FUSION_PROVISION_TOKEN`). The bundle carries no Management App endpoint or credential: the tunnel never calls the Management App (v2 §17, adopted 2026-11-03). The Setup App publishes the org-signed key blob and delivers the bundle: relay endpoint/session/token, role, `studyId`/`jobId`/`legId`, session nonce, the pinned peer-org key **for this leg**, the local bearer token, the manifest caps and (on re-provision) `capsConsumed`.
+3. **Peer key.** Fetched from the BMA directory by the Setup App and delivered on `POST /local/peer-key`; `GET /local/status` carries `awaitingPeerGeneration` while the tunnel needs one. Verified here against the **pinned** org key — never against anything in the directory response — with generation monotonicity (strictly newer after a peer restart).
+4. **Relay + channel.** Outbound WSS, token + PoP challenge, `Noise_IK_25519_ChaChaPoly_BLAKE2b` (destination initiates and pre-shares the source's static; the source compares the destination's static against the pin-verified directory key before message 2). Prologue binds study, session, org slugs, roles, generations and the BMA nonce. The relay tells each side whether the peer is attached and the peer's key fingerprint; a changed fingerprint means the peer restarted: the tunnel raises `awaitingPeerGeneration` (last + 1) on its local status, the Setup App delivers the new blob, and the tunnel re-handshakes.
+5. **Egress.** Exactly one endpoint outside the enclave: the relay. The Setup App is the enclave's only Management App client, at launch and for the whole study.
+6. **Local API** (bearer-authenticated): `GET /v1/info`, `POST /v1/request`, `DELETE /v1/request/:correlationId`, `GET /v1/responses/:correlationId`, `GET /v1/messages/next`, `POST /v1/messages`, `POST /v1/complete`. A `200` on a long-poll **is** the acknowledgement; there is no ack route. Direction is structural: a source has no route through which to originate.
+7. **Reliability, owned entirely by the two tunnels.** 32 KiB chunks with AEAD-bound headers, bucketed padding, a bounded plaintext outbox re-encrypted across epochs and retransmitted on a timer (`ERRORED` after `FUSION_MAX_SENDS` or `FUSION_UNACKED_MAX_MS`), end-to-end ACKs, dedup by AEAD-protected `messageId`, NACK-discard, explicit transport counters with a replay window, source-enforced caps on response **and** query plaintext bytes, budget hints, authenticated CLOSE carrying the terminal code. The relay token is replaced by the Setup App on `POST /local/relay-token`, and the content-free status report is read by it on `GET /local/status` and forwarded. The relay stores nothing: a relay restart is just a reconnect.
 
 ## Contracts this repo owns (mirrored elsewhere)
 
 | File                          | Contract                                                                          | Consumer        |
 | ----------------------------- | --------------------------------------------------------------------------------- | --------------- |
 | `src/schemas/provisioning.ts` | `/local/identity`, `/local/configure` bundle                                      | setup-app       |
+| `src/schemas/broker.ts`       | `/local/peer-key`, `/local/relay-token`, `/local/status` (the brokered routes)    | setup-app       |
 | `src/local-api.ts`            | the `/v1/*` API (schemas + routes in one file)                                    | fusion-sdk      |
-| `src/schemas/bma.ts`          | key blob + signature payload, peer-key, relay-session, credential, status report  | management-app  |
+| `src/schemas/bma.ts`          | key blob + signature payload, peer-key, relay-session, status report (org-JWT)    | management-app  |
 | `src/schemas/channel.ts`      | prologue, chunk header, transport frame, channel message (frozen v1 byte layouts) | the peer tunnel |
 | `src/relay-protocol.ts`       | **verbatim copy** of `fusion-relay/src/protocol.ts`; `pnpm run check:protocol`    | fusion-relay    |
 
@@ -41,7 +43,7 @@ pnpm run build         # esbuild → dist/server.js (CJS; sodium-native external
 pnpm run dev           # tsx watch
 ```
 
-Compose stacks (fake relay, fake BMA, one fake Setup App, tunnels, scripted RCs):
+Compose stacks (fake relay, fake BMA, one fake Setup App that provisions and then brokers, tunnels, scripted RCs). The tunnels share a network with the relay only, never with the fake BMA:
 
 ```sh
 pnpm run compose:two-party   # one leg dp-a → si-hub; exits with the destination RC's code
@@ -50,7 +52,7 @@ pnpm run compose:hub         # two legs (dp-a, dp-b) into one destination enclav
 
 Every tunnel container runs `read_only` with no volumes; CI also starts the runtime image with `docker run --read-only` and checks `/health`.
 
-One enclave at a time, for tunnels that run somewhere else (the in-enclave tests in `fusion-testing`): `testing/bin/setup-org.ts` (`pnpm run harness:setup-org`) is the per-org half of `setup.ts`. It provisions one tunnel for one org, leg and role against a fake BMA, holding only its own org's private key (`ORG_PRIVATE_KEY_PEM`) and taking the peer org's public key as the pinned value (`PEER_ORG_PUBLIC_KEY_PEM`); `TUNNEL_URL` or `TUNNEL_URLS` + `TUNNEL_LABEL`, `FUSION_PROVISION_TOKEN`, `BMA_URL`, `ORG_SLUG`, `PEER_ORG_SLUG`, `STUDY_ID`, `JOB_ID`, `LEG_ID`, `ROLE`, `LOCAL_API_TOKEN`, optional `CAPS_JSON`, `GUARDS_JSON`, `OPERATIONS_JSON`, `REGISTER_ORG`, `CHECK_LOCKED`, `WAIT_FOR_CHANNEL_UP_MS`. Exit 3 means the tunnel already holds another study. The fake BMA (`testing/bin/fake-bma.ts`) takes its relay-token signing key as `BMA_RELAY_PRIVATE_KEY_PEM` (the PEM itself, for a secret injected into the environment) or `BMA_RELAY_PRIVATE_KEY_FILE`; a value that is not a key is an error, never a generated fallback.
+One enclave at a time, for tunnels that run somewhere else (the in-enclave tests in `fusion-testing`): `testing/bin/setup-org.ts` (`pnpm run harness:setup-org`) is the per-org half of `setup.ts`. It provisions one tunnel for one org, leg and role against a fake BMA and then **stays up as that tunnel's broker until the leg ends** (exit 0 on `CLOSED`, 2 on `LIMIT_EXCEEDED`, 1 otherwise; wait on its `setup.channel_up` line, not its exit; cadence via `BROKER_POLL_MS`, `BROKER_STATUS_INTERVAL_MS`, `BROKER_TOKEN_REFRESH_LEAD_MS`), holding only its own org's private key (`ORG_PRIVATE_KEY_PEM`) and taking the peer org's public key as the pinned value (`PEER_ORG_PUBLIC_KEY_PEM`); `TUNNEL_URL` or `TUNNEL_URLS` + `TUNNEL_LABEL`, `FUSION_PROVISION_TOKEN`, `BMA_URL`, `ORG_SLUG`, `PEER_ORG_SLUG`, `STUDY_ID`, `JOB_ID`, `LEG_ID`, `ROLE`, `LOCAL_API_TOKEN`, optional `CAPS_JSON`, `GUARDS_JSON`, `OPERATIONS_JSON`, `REGISTER_ORG`, `CHECK_LOCKED`, `WAIT_FOR_CHANNEL_UP_MS`. Exit 3 means the tunnel already holds another study. The fake BMA (`testing/bin/fake-bma.ts`) takes its relay-token signing key as `BMA_RELAY_PRIVATE_KEY_PEM` (the PEM itself, for a secret injected into the environment) or `BMA_RELAY_PRIVATE_KEY_FILE`; a value that is not a key is an error, never a generated fallback.
 
 ### Environment
 
@@ -61,9 +63,6 @@ One enclave at a time, for tunnels that run somewhere else (the in-enclave tests
 | `FUSION_LONGPOLL_MS`                              | long-poll hold                                                                                                        | 25000       |
 | `FUSION_HEARTBEAT_MS` / `FUSION_HEARTBEAT_MISSES` | relay heartbeat watchdog (ADMITTED cadence overrides)                                                                 | 30000 / 2   |
 | `FUSION_RECONNECT_MIN_MS` / `_MAX_MS`             | relay re-dial backoff                                                                                                 | 500 / 30000 |
-| `FUSION_TOKEN_REFRESH_LEAD_MS`                    | pre-fetch relay token / refresh credential this long before `exp`                                                     | 120000      |
-| `FUSION_STATUS_INTERVAL_MS`                       | BMA status report cadence (also on transitions, near a cap, and terminally)                                           | 60000       |
-| `FUSION_PEERKEY_POLL_MS`                          | directory poll while the peer has not published                                                                       | 5000        |
 | `FUSION_CLOSE_TIMEOUT_MS`                         | bound on the CLOSE sequence                                                                                           | 30000       |
 | `FUSION_HANDSHAKE_RETRY_MS` / `_MAX_ATTEMPTS`     | message-1 retry cadence / bound                                                                                       | 2000 / 300  |
 | `FUSION_RETRANSMIT_MS`                            | re-send an un-ACKed message after this long                                                                           | 5000        |
@@ -148,10 +147,10 @@ src/
   http.ts                          router, node:http adapter, JSON helpers, flat error bodies
   local-api.ts                     the /v1 contract: schemas, guard, routes
   relay-protocol.ts                verbatim copy of the relay's wire contract
-  schemas/                         provisioning bundle, BMA, channel byte layouts (zod)
+  schemas/                         provisioning bundle, brokered local routes, BMA, channel byte layouts (zod)
   lib/identity lifecycle long-poll exchange channel relay-client exit logger
+  lib/control verify-peer-key      what the Setup App supplies and collects: peer key (pin-verified), relay token, status
   lib/noise/                       NoiseSession over noise-handshake, transport cipher, prologue, chunk header
-  lib/bma/                         peer-key verification, credential helpers, BMA client
   reliability/                     padding, chunker, outbox, inbox, caps, delivery (retransmit + ACK)
 testing/                           fake relay, fake BMA, fake Setup App, RC drivers, harnesses, compose entrypoints
 tests/integration/                 reliability, close and study (two-party + hub) scenarios
@@ -160,8 +159,9 @@ docs/decisions/                    ADRs
 
 ## Known gaps and hand-offs
 
-- **Not run against a real BMA.** The BMA endpoints in `schemas/bma.ts` are this repo's proposal and need the BMA team's review (notably `legId`-scoped directory rows, the relay-session response carrying the delegated credential on org-JWT calls, `POST /tunnel/credential`, and the strict status-report shape).
+- **Not run against a real BMA.** The BMA endpoints in `schemas/bma.ts` are this repo's proposal and need the BMA team's review (notably `legId`-scoped directory rows, org-JWT on every route with a party-of-the-leg check, and the strict status-report shape). The fake's party check is "has published into the leg"; a real BMA reads the study record.
 - **`/local/*` requires the bootstrap bearer** `FUSION_PROVISION_TOKEN` (security review C18 / threat model EB-08): the RC shares the tunnel's network namespace and must not be able to win the provisioning race. The Setup App has to mint a per-tunnel token, put it in the tunnel container's environment (not the RC's) and present it on both `/local` calls — Setup App work outside this repo.
+- **The Setup App is a runtime dependency of a running study** (v2 §17.3): if it stops, no peer key, relay token or status moves. The broker loop in `testing/fake-setup-app.ts` is the reference for the real one (FU-057): poll `GET /local/status`, deliver the peer key when `awaitingPeerGeneration` is set (and until the channel is first up), replace the relay token ahead of `relayTokenExpiresAt`, forward any report whose `reason` is not `interval` at once. Relay-token lifetime must be at least 3 × the poll interval plus the relay's grace window. The tunnel holds its exit up to 5 s for a Setup App that has been reading status to collect the terminal report.
 - **Setup App work outside this repo**: N sidecars per hub task, per-leg provisioning, explicit `StopTask`, `capsConsumed` re-seeding from the BMA's last report.
 - A source's re-issued unanswered query is re-queued for a restarted RC (v2 §8 row 3); a live RC must dedup by `correlationId`, which the SDK does.
 - Runtime image is `node:22-bookworm-slim`, not Alpine: the `sodium-native` prebuild links glibc (ADR 0001).

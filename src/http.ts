@@ -25,6 +25,7 @@ export type ApiErrorCode =
     | 'NOT_READY'
     | 'CONFLICT'
     | 'VALIDATION'
+    | 'PEER_KEY_REJECTED'
     | 'NOT_FOUND'
     | 'TOO_LARGE'
     | 'BACKPRESSURE'

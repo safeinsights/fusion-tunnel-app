@@ -23,13 +23,13 @@ export type ExitPolicyOptions = {
     exit: (code: number) => void
     /** Keep the local API up this long after the terminal state so the RC can read the terminal body. */
     graceMs: number
-    /** How long to wait for the terminal status report before giving up on it. */
+    /** How long to wait for the Setup App to read the terminal status before giving up on it. */
     reportTimeoutMs?: number
     sleep?: (ms: number) => Promise<void>
 }
 
 export type ExitPolicy = {
-    /** Graceful stop on SIGTERM/SIGINT: a shutdown status report, then exit 0. */
+    /** Graceful stop on SIGTERM/SIGINT (the Setup App sent it, so there is nothing to report): exit 0. */
     shutdown(signal: string): Promise<void>
     uninstall(): void
 }
@@ -44,9 +44,9 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
         if (exiting) return
         exiting = true
         log.info('tunnel.exiting', { code, reason, state: tunnel.lifecycle.state })
-        // Let the terminal status report leave first (the BMA client sends it on the transition).
-        const reported = tunnel.bma?.terminalReported()
-        if (reported) await Promise.race([reported, sleep(options.reportTimeoutMs ?? 5_000)])
+        // Let a Setup App that is collecting status read the terminal report before the API goes away.
+        const control = tunnel.control
+        if (control?.hasReader) await Promise.race([control.terminalRead(), sleep(options.reportTimeoutMs ?? 5_000)])
         await sleep(options.graceMs)
         tunnel.stop()
         await close(tunnel.server).catch(() => undefined)
@@ -63,7 +63,6 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
             if (exiting) return
             exiting = true
             log.info('tunnel.shutdown', { signal, state: tunnel.lifecycle.state })
-            await tunnel.bma?.report('shutdown').catch(() => undefined)
             tunnel.stop()
             await close(tunnel.server).catch(() => undefined)
             options.exit(0)

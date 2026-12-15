@@ -30,7 +30,6 @@ export const makeBundle = (overrides: Partial<ConfigurationBundle> = {}): Config
     peerOrgSlug: 'dp-a',
     keyGeneration: 1,
     relay: { endpoint: 'wss://relay.test/ws', sessionId: 'relay-session-1', token: 'relay-token' },
-    bma: { endpoint: 'https://bma.test', credential: 'delegated-credential' },
     sessionNonce: randomBytes(32).toString('base64url'),
     peerOrgPublicKey: testOrgKey().pem,
     localApiToken: LOCAL_API_TOKEN,
@@ -66,8 +65,7 @@ export const startTunnel = async (
         FUSION_PROVISION_TOKEN: PROVISION_TOKEN,
         ...options.env,
     })
-    // Harness tunnels play the directory themselves unless a test wires a BMA explicitly.
-    const tunnel = createTunnel(config, { bma: null, ...options.deps })
+    const tunnel = createTunnel(config, options.deps)
     const port = await listen(tunnel.server, 0)
     return { tunnel, baseUrl: `http://127.0.0.1:${port}`, close: () => close(tunnel.server) }
 }

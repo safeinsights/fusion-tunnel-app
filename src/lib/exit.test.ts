@@ -6,7 +6,7 @@ import { listen } from '@/http'
 import { makeBundle, driveToChannelUp } from '@/testing/fixtures'
 
 const start = async () => {
-    const tunnel = createTunnel(loadConfig({ PORT: '0' }), { bma: null })
+    const tunnel = createTunnel(loadConfig({ PORT: '0' }))
     await listen(tunnel.server, 0)
     return tunnel
 }

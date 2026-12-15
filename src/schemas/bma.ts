@@ -5,9 +5,12 @@ import { BudgetSchema, TerminalCodeSchema } from '@/local-api'
 import { EpochTagSchema } from '@/schemas/channel'
 import { CapsConsumedSchema, RoleSchema } from '@/schemas/provisioning'
 
-// Management-App (BMA) fusion contract as the tunnel consumes it (owned here — plan §0.3; the
-// BMA team implements against it). Everything is scoped by legId: directory rows and the
-// generation counter per (study, leg, org), one relay session and one nonce per leg (plan §10).
+// Management-App (BMA) fusion contract (owned here — plan §0.3; the BMA team implements against
+// it). Every route is Setup-App-facing under org-JWT: the tunnel never calls the Management App
+// (v2 §17, adopted 2026-11-03) and holds no credential for it. The Setup App publishes keys,
+// fetches the peer's blob, fetches and refreshes relay tokens and forwards the tunnel's status.
+// Everything is scoped by legId: directory rows and the generation counter per (study, leg, org),
+// one relay session and one nonce per leg (plan §10).
 
 const base64urlBytes = (bytes: number) =>
     z.base64url().refine((value) => Buffer.from(value, 'base64url').byteLength === bytes, {
@@ -39,7 +42,11 @@ export const PublishKeyRequestSchema = KeyBlobSchema.extend({ studyId: Id, jobId
 export type PublishKeyRequest = z.infer<typeof PublishKeyRequestSchema>
 export const PublishKeyResponseSchema = z.object({ generation: z.int().positive() })
 
-/** GET /tunnel/peer-key?legId= — delegated credential. 204 until the peer has published. */
+/**
+ * GET /tunnel/peer-key?studyId=&legId= — Setup App, org-JWT, a party of the leg only. 204 until the
+ * peer has published. The Setup App delivers the blob to its tunnel (POST /local/peer-key), which
+ * verifies it against the pinned peer-org key: nothing on this path is trusted for authenticity.
+ */
 export const PeerKeyResponseSchema = KeyBlobSchema.extend({
     studyId: Id,
     jobId: Id,
@@ -100,28 +107,12 @@ export const verifyKeyBlobSignature = (
     }
 }
 
-// ---- relay session and credentials -----------------------------------------------------------
-
-export const TUNNEL_CREDENTIAL_AUDIENCE = 'safeinsights:fusion-tunnel-api'
-
-/** Claims of the delegated tunnel credential (v2 §5). The tunnel carries it; it never verifies it. */
-export const DelegatedCredentialClaimsSchema = z.object({
-    aud: z.literal(TUNNEL_CREDENTIAL_AUDIENCE),
-    iss: z.string().min(1),
-    exp: z.int(),
-    iat: z.int(),
-    component: z.literal('tunnel'),
-    studyId: Id,
-    jobId: Id,
-    legId: Id,
-    orgSlug: OrgSlug,
-    role: RoleSchema,
-})
-export type DelegatedCredentialClaims = z.infer<typeof DelegatedCredentialClaimsSchema>
+// ---- relay session ---------------------------------------------------------------------------
 
 /**
- * GET /tunnel/relay-session?legId= — org-JWT (Setup App at provisioning, also receives the
- * delegated credential) or delegated credential (tunnel refreshing its relay token).
+ * GET /tunnel/relay-session?studyId=&jobId=&legId=&role= — Setup App, org-JWT, at provisioning and
+ * again for every relay-token refresh. 409 until the caller's key is published (the token embeds
+ * its popKey). Session id and nonce are the same on every call for the leg; only the token is new.
  */
 export const RelaySessionResponseSchema = z.object({
     relayEndpoint: z.url({ protocol: /^(wss|ws|https|http)$/ }),
@@ -132,22 +123,16 @@ export const RelaySessionResponseSchema = z.object({
     direction: z.string().min(1).max(128),
     peerOrgSlug: OrgSlug,
     sessionNonce: base64urlBytes(32),
-    /** Present only on org-JWT calls (provisioning). */
-    credential: z.string().min(1).optional(),
-    credentialExpiresAt: z.iso.datetime().optional(),
 })
 export type RelaySessionResponse = z.infer<typeof RelaySessionResponseSchema>
-
-/** POST /tunnel/credential — delegated credential; returns a fresh one. */
-export const CredentialResponseSchema = z.object({ credential: z.string().min(1), expiresAt: z.iso.datetime() })
-export type CredentialResponse = z.infer<typeof CredentialResponseSchema>
 
 // ---- status reports --------------------------------------------------------------------------
 
 /**
- * POST /tunnel/status — delegated credential. Content-free by construction (v2 §12): a strict
- * object of counters and identifiers; no field can carry payload content. The cap counters let
- * the BMA serve `capsConsumed` back on re-provision (plan §10).
+ * POST /tunnel/status — Setup App, org-JWT, forwarding verbatim what its tunnel returned on
+ * GET /local/status; `orgSlug` must be the caller's. Content-free by construction (v2 §12): a
+ * strict object of counters and identifiers; no field can carry payload content. The cap counters
+ * let the BMA serve `capsConsumed` back on re-provision (plan §10).
  */
 export const StatusReportSchema = z.strictObject({
     studyId: Id,
@@ -171,7 +156,8 @@ export const StatusReportSchema = z.strictObject({
     caps: z.strictObject({ consumed: CapsConsumedSchema, budget: BudgetSchema }).optional(),
     peerKeyRejected: z.boolean(),
     terminal: z.strictObject({ code: TerminalCodeSchema, reason: z.string().max(256) }).optional(),
-    reason: z.enum(['interval', 'near_limit', 'transition', 'terminal', 'shutdown']),
+    /** Why the tunnel flagged this read: nothing new, a cap nearly spent, a state change, or the end of the leg. */
+    reason: z.enum(['interval', 'near_limit', 'transition', 'terminal']),
     reportedAt: z.iso.datetime(),
 })
 export type StatusReport = z.infer<typeof StatusReportSchema>

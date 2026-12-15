@@ -2,8 +2,8 @@ import type http from 'node:http'
 import { createPublicKey } from 'node:crypto'
 import type { ServerConfig } from '@/config'
 import { bearerMatches, createHttpServer, error, ok, parseBody, Router, type Req, type Res } from '@/http'
-import { BmaClient } from '@/lib/bma/client'
-import type { VerifiedPeer } from '@/lib/bma/verify-peer-key'
+import { Control } from '@/lib/control'
+import type { VerifiedPeer } from '@/lib/verify-peer-key'
 import { Channel, type ChannelDeps } from '@/lib/channel'
 import { createIdentity, type Identity } from '@/lib/identity'
 import { Exchange, type ExchangeTransport } from '@/lib/exchange'
@@ -12,6 +12,13 @@ import { LongPoll } from '@/lib/long-poll'
 import { log } from '@/lib/logger'
 import { NEXT_QUERY_KEY, registerLocalApi, terminalBody, type DeliveredMessage } from '@/local-api'
 import { CapsMeter } from '@/reliability/caps'
+import {
+    PeerKeyDeliverySchema,
+    RelayTokenDeliverySchema,
+    type LocalStatusResponse,
+    type PeerKeyDeliveryResponse,
+    type RelayTokenDeliveryResponse,
+} from '@/schemas/broker'
 import { ConfigurationBundleSchema, type ConfigurationBundle } from '@/schemas/provisioning'
 
 export type ConfigureResult = 'configured' | 'unchanged' | 'conflict' | 'terminal'
@@ -22,8 +29,6 @@ export type TunnelDeps = {
     transport?: ExchangeTransport
     now?: () => Date
     channelDeps?: Pick<ChannelDeps, 'relayFactory' | 'tokenProvider'>
-    /** `null` disables the BMA client (harnesses that play the directory themselves). */
-    bma?: null | { fetch?: typeof fetch }
 }
 
 /**
@@ -43,7 +48,8 @@ export type Tunnel = {
     readonly exchange: Exchange | undefined
     readonly channel: Channel | undefined
     readonly caps: CapsMeter | undefined
-    readonly bma: BmaClient | undefined
+    /** Peer key, relay token and status, as supplied and collected by the Setup App over /local/*. */
+    readonly control: Control | undefined
     configure(bundle: ConfigurationBundle): ConfigureResult
     setTransport(transport: ExchangeTransport): void
     /** The peer's key passed verification: attach to the relay (first time) or re-handshake. */
@@ -73,7 +79,7 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
     let exchange: Exchange | undefined
     let channel: Channel | undefined
     let caps: CapsMeter | undefined
-    let bma: BmaClient | undefined
+    let control: Control | undefined
 
     lifecycle.onTransition((transition) => {
         log.info('lifecycle.transition', {
@@ -108,8 +114,8 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
         get caps() {
             return caps
         },
-        get bma() {
-            return bma
+        get control() {
+            return control
         },
         server: undefined as unknown as http.Server, // assigned below
         configure(next) {
@@ -128,30 +134,27 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
                 lifecycle,
                 caps,
                 now: () => now().getTime(),
-                // The relay client dials with whatever token the BMA client has most recently pre-fetched.
-                tokenProvider: () => bma?.currentRelayToken() ?? next.relay.token,
+                // The relay client dials with whatever token the Setup App most recently delivered.
+                tokenProvider: () => control?.currentRelayToken() ?? next.relay.token,
                 ...deps.channelDeps,
             })
             exchange.setTransport(deps.transport ?? channel.delivery)
+            control = new Control({
+                bundle: next,
+                identity,
+                lifecycle,
+                channel,
+                exchange,
+                caps,
+                verifiedPeer: (peer) => tunnel.verifiedPeer(peer),
+                now: () => now().getTime(),
+            })
+            // Before the CONFIGURED transition, so the first status read already carries it.
+            control.start()
             lifecycle.transition('CONFIGURED', 'configuration bundle accepted')
-            if (deps.bma !== null) {
-                bma = new BmaClient({
-                    bundle: next,
-                    identity,
-                    lifecycle,
-                    channel,
-                    exchange,
-                    tuning: config.tuning,
-                    caps,
-                    verifiedPeer: (peer) => tunnel.verifiedPeer(peer),
-                    fetch: deps.bma?.fetch,
-                    now: () => now().getTime(),
-                })
-                bma.start()
-            }
-            // Recovery (v2 §8): a peer that rejoined with new keys needs a fresh directory fetch; an
-            // initiator that exhausted its handshake attempts cannot come up.
-            channel.on('peerRejoined', () => bma?.refetchPeerKey())
+            // Recovery (v2 §8): a peer that rejoined with new keys needs its new directory blob, which
+            // only the Setup App can fetch; an initiator that exhausted its handshake attempts cannot come up.
+            channel.on('peerRejoined', () => control?.peerRejoined())
             channel.on('handshakeFailed', (reason) => lifecycle.fail('ERRORED', `handshake: ${reason}`))
             log.info('tunnel.configured', {
                 studyId: next.studyId,
@@ -180,7 +183,6 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
             channel?.close('STUDY_COMPLETE', reason)
         },
         stop() {
-            bma?.stop()
             channel?.stop()
         },
     }
@@ -205,7 +207,56 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
         if (result === 'terminal') return ok(terminalBody(tunnel))
         return ok({ state: lifecycle.state, configured: result === 'configured' })
     })
+    // The brokered routes (schemas/broker.ts): the Setup App is this tunnel's only path to the
+    // Management App, so it delivers what the tunnel needs and collects what it reports.
+    router.register('GET', '/local/status', (req) => {
+        const denied = provisioning(req)
+        if (denied) return denied
+        const body: LocalStatusResponse = control ? control.readStatus() : { state: lifecycle.state }
+        return ok(body)
+    })
+    router.register('POST', '/local/peer-key', (req) => {
+        const denied = provisioning(req) ?? brokered()
+        if (denied) return denied
+        const parsed = parseBody(req, PeerKeyDeliverySchema)
+        if (!parsed.ok) return parsed.res
+        const outcome = control!.deliverPeerKey(parsed.data)
+        if (!outcome.ok) {
+            return outcome.reason === 'stale_generation'
+                ? error(409, 'CONFLICT', 'a newer peer key generation is already held', { reason: outcome.reason })
+                : error(422, 'PEER_KEY_REJECTED', 'the peer key failed verification', { reason: outcome.reason })
+        }
+        const body: PeerKeyDeliveryResponse = {
+            state: lifecycle.state,
+            accepted: outcome.accepted,
+            generation: outcome.generation,
+        }
+        return ok(body)
+    })
+    router.register('POST', '/local/relay-token', (req) => {
+        const denied = provisioning(req) ?? brokered()
+        if (denied) return denied
+        const parsed = parseBody(req, RelayTokenDeliverySchema)
+        if (!parsed.ok) return parsed.res
+        const outcome = control!.setRelayToken(parsed.data.relayToken)
+        if (!outcome.ok) {
+            return outcome.reason === 'mismatch'
+                ? error(409, 'CONFLICT', 'the relay token is for a different session or role')
+                : error(400, 'VALIDATION', 'relayToken is not a JWT with an expiry')
+        }
+        const body: RelayTokenDeliveryResponse = { relayTokenExpiresAt: outcome.expiresAt }
+        return ok(body)
+    })
     registerLocalApi(router, tunnel)
+
+    /** Deliveries only make sense on a configured tunnel that has not ended. */
+    function brokered(): Res | undefined {
+        if (!control) {
+            return { ...error(503, 'NOT_READY', 'tunnel is not configured'), headers: { 'retry-after': '2' } }
+        }
+        if (lifecycle.isTerminal()) return error(409, 'CONFLICT', `tunnel has ended (${lifecycle.state})`)
+        return undefined
+    }
 
     /**
      * The front door for the provisioning API: the Setup App's bootstrap bearer, checked constant-time

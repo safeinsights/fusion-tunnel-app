@@ -18,12 +18,6 @@ export const TUNING_DEFAULTS = Object.freeze({
     /** Exponential reconnect backoff bounds (jitter is applied on top). */
     reconnectMinMs: 500,
     reconnectMaxMs: 30_000,
-    /** Fetch a replacement relay token / credential this long before the current one expires. */
-    tokenRefreshLeadMs: 120_000,
-    /** Content-free status report cadence to the BMA (§12). */
-    statusIntervalMs: 60_000,
-    /** Peer-key directory poll interval while the peer has not published (204). */
-    peerKeyPollMs: 5_000,
     /** Bound on the CLOSE sequence before the tunnel gives up waiting for acks (§7.6). */
     closeTimeoutMs: 30_000,
     /** Initiator resends handshake message 1 at this cadence while the peer is attached, up to the bound. */
@@ -55,9 +49,6 @@ export const TUNING_ENV: Readonly<Record<keyof Tuning, string>> = Object.freeze(
     heartbeatMisses: 'FUSION_HEARTBEAT_MISSES',
     reconnectMinMs: 'FUSION_RECONNECT_MIN_MS',
     reconnectMaxMs: 'FUSION_RECONNECT_MAX_MS',
-    tokenRefreshLeadMs: 'FUSION_TOKEN_REFRESH_LEAD_MS',
-    statusIntervalMs: 'FUSION_STATUS_INTERVAL_MS',
-    peerKeyPollMs: 'FUSION_PEERKEY_POLL_MS',
     closeTimeoutMs: 'FUSION_CLOSE_TIMEOUT_MS',
     handshakeRetryMs: 'FUSION_HANDSHAKE_RETRY_MS',
     handshakeMaxAttempts: 'FUSION_HANDSHAKE_MAX_ATTEMPTS',
