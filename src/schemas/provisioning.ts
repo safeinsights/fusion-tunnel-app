@@ -1,8 +1,10 @@
 import { z } from 'zod'
 
 // Setup-App-facing provisioning contract (owned by this repo — plan §0.3). `GET /local/identity`
-// returns IdentityResponse; `POST /local/configure` accepts ConfigurationBundle. Payloads on
-// this API are plaintext and never leave the enclave in that form.
+// returns IdentityResponse; `POST /local/configure` accepts ConfigurationBundle. The routes the
+// Setup App brokers through for the rest of the study (`/local/peer-key`, `/local/relay-token`,
+// `/local/status`) are in schemas/broker.ts. Payloads on this API are plaintext and never leave
+// the enclave in that form.
 
 export const KEY_BYTES = 32
 
@@ -88,11 +90,6 @@ export const ConfigurationBundleSchema = z.object({
         endpoint: z.url({ protocol: /^(wss|ws|https|http)$/ }),
         sessionId: Id,
         token: z.string().min(1).max(8192),
-    }),
-    bma: z.object({
-        endpoint: z.url({ protocol: /^https?$/ }),
-        /** The delegated tunnel credential (short-lived, job-scoped JWT — v2 §5). */
-        credential: z.string().min(1).max(8192),
     }),
     /** BMA-minted 32-byte nonce, identical on both sides of the leg (v2 §6). */
     sessionNonce: base64urlBytes(KEY_BYTES),

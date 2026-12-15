@@ -6,9 +6,6 @@ import { v4 as uuidv4 } from 'uuid'
 import {
     PublishKeyRequestSchema,
     StatusReportSchema,
-    TUNNEL_CREDENTIAL_AUDIENCE,
-    DelegatedCredentialClaimsSchema,
-    type DelegatedCredentialClaims,
     type PeerKeyResponse,
     type PublishKeyRequest,
     type StatusReport,
@@ -21,8 +18,9 @@ import { mintRelayToken, testBmaKey, type BmaKeypair } from '@/testing/relay-tok
 // generation counter are keyed by (study, leg, org); one relay session and one nonce per leg;
 // run groups become visible only when every leg is launch-eligible and a launch-window expiry
 // fails all legs atomically; status ingestion retains the cap counters and serves them back as
-// capsConsumed. Org-JWT (Setup App) and delegated-credential (tunnel) authentication are real:
-// RS256 against registered org keys and the BMA's own key respectively.
+// capsConsumed. Every route is Setup-App-facing (v2 §17): the tunnel never calls here. Org-JWT
+// authentication is real (RS256 against registered org keys, `aud`, `exp`, bounded age), and a
+// caller only reaches a leg it has published a key into.
 
 export const ORG_JWT_AUDIENCE = 'safeinsights:bma'
 
@@ -39,7 +37,6 @@ export type FakeBmaOptions = {
     /** org slug → SPKI PEM; org-JWTs are verified against these. */
     orgs?: Record<string, string>
     relayTokenTtlS?: number
-    credentialTtlS?: number
     /** Bind address; 127.0.0.1 by default, 0.0.0.0 for compose. */
     host?: string
 }
@@ -47,16 +44,12 @@ export type FakeBmaOptions = {
 export interface FakeBmaEvents {
     keyPublished: [row: DirectoryRow]
     peerKeyServed: [legId: string, forOrg: string, generation: number]
-    relaySessionIssued: [legId: string, role: Role, caller: 'org' | 'tunnel']
-    credentialIssued: [legId: string, role: Role]
+    relaySessionIssued: [legId: string, role: Role, orgSlug: string]
     statusReceived: [report: StatusReport]
     unauthorized: [path: string, reason: string]
 }
 
-type Auth =
-    | { kind: 'org'; orgSlug: string }
-    | { kind: 'tunnel'; claims: DelegatedCredentialClaims }
-    | { kind: 'none'; reason: string }
+type Auth = { kind: 'org'; orgSlug: string } | { kind: 'none'; reason: string }
 
 export class FakeBma extends EventEmitter<FakeBmaEvents> {
     readonly key: BmaKeypair
@@ -152,20 +145,6 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
         return session
     }
 
-    mintCredential(
-        claims: Omit<DelegatedCredentialClaims, 'aud' | 'iss' | 'exp' | 'iat' | 'component'>,
-        ttlS?: number,
-    ): { credential: string; expiresAt: string } {
-        const now = Math.floor(Date.now() / 1000)
-        const exp = now + (ttlS ?? this.options.credentialTtlS ?? 900)
-        const credential = jwt.sign(
-            { aud: TUNNEL_CREDENTIAL_AUDIENCE, iss: 'fake-bma', iat: now, exp, component: 'tunnel', ...claims },
-            this.key.privateKey,
-            { algorithm: 'RS256' },
-        )
-        return { credential, expiresAt: new Date(exp * 1000).toISOString() }
-    }
-
     // ---- http -------------------------------------------------------------------------------
 
     private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -187,8 +166,6 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
                     return this.getPeerKey(res, auth, url)
                 case 'GET /tunnel/relay-session':
                     return this.getRelaySession(res, auth, url)
-                case 'POST /tunnel/credential':
-                    return this.postCredential(res, auth)
                 case 'POST /tunnel/status':
                     return this.postStatus(res, auth, body)
                 case 'GET /tunnel/consumed':
@@ -219,19 +196,6 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
         if (!token) return { kind: 'none', reason: 'missing bearer' }
         const decoded = jwt.decode(token)
         if (!decoded || typeof decoded !== 'object') return { kind: 'none', reason: 'undecodable' }
-        if (decoded.aud === TUNNEL_CREDENTIAL_AUDIENCE) {
-            try {
-                const verified = jwt.verify(token, this.key.publicPem, {
-                    algorithms: ['RS256'],
-                    audience: TUNNEL_CREDENTIAL_AUDIENCE,
-                })
-                const claims = DelegatedCredentialClaimsSchema.safeParse(verified)
-                if (!claims.success) return { kind: 'none', reason: 'bad credential claims' }
-                return { kind: 'tunnel', claims: claims.data }
-            } catch (error) {
-                return { kind: 'none', reason: `credential: ${error instanceof Error ? error.message : 'invalid'}` }
-            }
-        }
         const iss = typeof decoded.iss === 'string' ? decoded.iss : undefined
         const orgKey = iss ? this.orgs[iss] : undefined
         if (!iss || !orgKey) return { kind: 'none', reason: 'unknown org' }
@@ -245,16 +209,14 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
 
     private requireOrg(res: http.ServerResponse, auth: Auth, path: string): string | undefined {
         if (auth.kind === 'org') return auth.orgSlug
-        this.emit('unauthorized', path, auth.kind === 'none' ? auth.reason : 'wrong credential kind')
+        this.emit('unauthorized', path, auth.reason)
         this.json(res, 401, { error: 'org-JWT required' })
         return undefined
     }
 
-    private requireTunnel(res: http.ServerResponse, auth: Auth, path: string): DelegatedCredentialClaims | undefined {
-        if (auth.kind === 'tunnel') return auth.claims
-        this.emit('unauthorized', path, auth.kind === 'none' ? auth.reason : 'wrong credential kind')
-        this.json(res, 401, { error: 'delegated tunnel credential required' })
-        return undefined
+    /** In production the leg's parties come from the study record; here a party is an org that published into it. */
+    private isParty(studyId: string, legId: string, orgSlug: string): boolean {
+        return this.latest(studyId, legId, orgSlug) !== undefined
     }
 
     private putKeys(res: http.ServerResponse, auth: Auth, body: unknown): void {
@@ -271,13 +233,14 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
     }
 
     private getPeerKey(res: http.ServerResponse, auth: Auth, url: URL): void {
-        const claims = this.requireTunnel(res, auth, '/tunnel/peer-key')
-        if (!claims) return
+        const orgSlug = this.requireOrg(res, auth, '/tunnel/peer-key')
+        if (!orgSlug) return
+        const studyId = url.searchParams.get('studyId')
         const legId = url.searchParams.get('legId')
-        if (!legId) return this.json(res, 400, { error: 'legId required' })
-        if (legId !== claims.legId) return this.json(res, 403, { error: 'credential is not scoped to this leg' })
+        if (!studyId || !legId) return this.json(res, 400, { error: 'studyId and legId required' })
+        if (!this.isParty(studyId, legId, orgSlug)) return this.json(res, 403, { error: 'not a party of this leg' })
         const peerRow = this.rows
-            .filter((r) => r.studyId === claims.studyId && r.legId === legId && r.orgSlug !== claims.orgSlug)
+            .filter((r) => r.studyId === studyId && r.legId === legId && r.orgSlug !== orgSlug)
             .sort((a, b) => b.generation - a.generation)[0]
         if (!peerRow) {
             res.writeHead(204)
@@ -286,38 +249,19 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
         }
         const { publishedAt: _p, ...blob } = peerRow
         const response: PeerKeyResponse = blob
-        this.emit('peerKeyServed', legId, claims.orgSlug, peerRow.generation)
+        this.emit('peerKeyServed', legId, orgSlug, peerRow.generation)
         this.json(res, 200, response)
     }
 
     private getRelaySession(res: http.ServerResponse, auth: Auth, url: URL): void {
+        const orgSlug = this.requireOrg(res, auth, '/tunnel/relay-session')
+        if (!orgSlug) return
         const legId = url.searchParams.get('legId')
-        if (!legId) return this.json(res, 400, { error: 'legId required' })
-        let studyId: string
-        let jobId: string
-        let role: Role
-        let orgSlug: string
-        let caller: 'org' | 'tunnel'
-        if (auth.kind === 'tunnel') {
-            if (legId !== auth.claims.legId)
-                return this.json(res, 403, { error: 'credential is not scoped to this leg' })
-            ;({ studyId, jobId, role, orgSlug } = auth.claims)
-            caller = 'tunnel'
-        } else if (auth.kind === 'org') {
-            const s = url.searchParams.get('studyId')
-            const j = url.searchParams.get('jobId')
-            const r = url.searchParams.get('role')
-            if (!s || !j || (r !== 'source' && r !== 'destination'))
-                return this.json(res, 400, { error: 'studyId, jobId and role required' })
-            studyId = s
-            jobId = j
-            role = r
-            orgSlug = auth.orgSlug
-            caller = 'org'
-        } else {
-            this.emit('unauthorized', '/tunnel/relay-session', auth.reason)
-            return this.json(res, 401, { error: 'authentication required' })
-        }
+        const studyId = url.searchParams.get('studyId')
+        const jobId = url.searchParams.get('jobId')
+        const role = url.searchParams.get('role')
+        if (!legId || !studyId || !jobId || (role !== 'source' && role !== 'destination'))
+            return this.json(res, 400, { error: 'studyId, jobId, legId and role required' })
         // Minted only after the caller's key is published (v2 §4.3): the token embeds its popKey.
         const row = this.latest(studyId, legId, orgSlug)
         if (!row) return this.json(res, 409, { error: 'publish the tunnel key before requesting a relay session' })
@@ -338,9 +282,7 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
             expiresInS: ttl,
             key: this.key,
         })
-        const credential = caller === 'org' ? this.mintCredential({ studyId, jobId, legId, orgSlug, role }) : undefined
-        if (credential) this.emit('credentialIssued', legId, role)
-        this.emit('relaySessionIssued', legId, role, caller)
+        this.emit('relaySessionIssued', legId, role, orgSlug)
         this.json(res, 200, {
             relayEndpoint: this.options.relayEndpoint,
             relaySessionId: session.relaySessionId,
@@ -350,33 +292,22 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
             direction: `${sourceOrg}->${destinationOrg}`,
             peerOrgSlug,
             sessionNonce: session.sessionNonce,
-            ...(credential ? { credential: credential.credential, credentialExpiresAt: credential.expiresAt } : {}),
         })
     }
 
-    private postCredential(res: http.ServerResponse, auth: Auth): void {
-        const claims = this.requireTunnel(res, auth, '/tunnel/credential')
-        if (!claims) return
-        const { studyId, jobId, legId, orgSlug, role } = claims
-        this.emit('credentialIssued', legId, role)
-        this.json(res, 200, this.mintCredential({ studyId, jobId, legId, orgSlug, role }))
-    }
-
     private postStatus(res: http.ServerResponse, auth: Auth, body: unknown): void {
-        const claims = this.requireTunnel(res, auth, '/tunnel/status')
-        if (!claims) return
+        const orgSlug = this.requireOrg(res, auth, '/tunnel/status')
+        if (!orgSlug) return
         const parsed = StatusReportSchema.safeParse(body)
         if (!parsed.success)
             return this.json(res, 400, {
                 error: 'invalid status report',
                 issues: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
             })
-        if (
-            parsed.data.legId !== claims.legId ||
-            parsed.data.studyId !== claims.studyId ||
-            parsed.data.role !== claims.role
-        ) {
-            return this.json(res, 403, { error: 'report does not match the credential scope' })
+        // A Setup App forwards only its own tunnel's report: its org, a leg it is a party of, its own job.
+        const own = this.latest(parsed.data.studyId, parsed.data.legId, orgSlug)
+        if (parsed.data.orgSlug !== orgSlug || !own || own.jobId !== parsed.data.jobId) {
+            return this.json(res, 403, { error: 'report does not match the caller' })
         }
         this.reports.push(parsed.data)
         this.emit('statusReceived', parsed.data)
@@ -390,6 +321,7 @@ export class FakeBma extends EventEmitter<FakeBmaEvents> {
         const studyId = url.searchParams.get('studyId')
         const legId = url.searchParams.get('legId')
         if (!studyId || !legId) return this.json(res, 400, { error: 'studyId and legId required' })
+        if (!this.isParty(studyId, legId, orgSlug)) return this.json(res, 403, { error: 'not a party of this leg' })
         const consumed = this.consumedFor(studyId, legId)
         if (!consumed) {
             res.writeHead(204)

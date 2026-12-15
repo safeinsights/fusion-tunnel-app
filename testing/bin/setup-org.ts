@@ -3,7 +3,7 @@ import type { Caps, Guards, Operation, Role } from '@/schemas/provisioning'
 import { FakeSetupApp } from '@/testing/fake-setup-app'
 import type { OrgKeypair } from '@/testing/fixtures'
 import { NotReadyError, TerminalError, waitForChannelUp } from '@/testing/rc-client'
-import { env, envJson, waitForHttp } from './env'
+import { brokerOptions, env, envJson, waitForHttp } from './env'
 
 // One enclave's Setup App stand-in: provisions ONE tunnel for ONE org, leg and role, the way a
 // real Setup App would from inside its own enclave. Unlike setup.ts (compose, every org at once) it
@@ -11,8 +11,14 @@ import { env, envJson, waitForHttp } from './env'
 // from the "approved study configuration". Intended to run as a one-off task next to the tunnel it
 // provisions; the org key and tokens arrive as secrets in the environment.
 //
-// Exit codes: 0 provisioned (and, with WAIT_FOR_CHANNEL_UP_MS, the leg reached CHANNEL_UP);
-// 3 the tunnel already holds a different bundle (409: it needs a fresh task); 1 anything else.
+// It does not exit after provisioning. The tunnel reaches nothing but the relay (v2 §17), so this
+// process stays up as its broker for the whole leg: it fetches the peer's key from the BMA and
+// delivers it, replaces the relay token ahead of expiry, and forwards the tunnel's status. Wait on
+// the `setup.channel_up` log line (or the RC's own readiness poll), not on this task's exit.
+//
+// Exit codes, once the leg has ended: 0 the tunnel CLOSED; 2 it ended LIMIT_EXCEEDED; 3 the tunnel
+// already held a different bundle (409: it needs a fresh task); 1 anything else, including a
+// tunnel that ERRORED or disappeared, or (with WAIT_FOR_CHANNEL_UP_MS) a leg that never came up.
 
 const line = (event: string, fields: Record<string, unknown> = {}) =>
     console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...fields }))
@@ -83,13 +89,18 @@ const main = async (): Promise<number> => {
     }
     if (configureStatus !== 200) return 1
 
+    const broker = app.broker(tunnelUrl, request, brokerOptions(line))
+
     if (flag('CHECK_LOCKED', true)) {
         const res = await fetch(`${tunnelUrl}/v1/info`, {
             headers: { authorization: 'Bearer not-the-local-api-token-0123456789' },
             signal: AbortSignal.timeout(5_000),
         })
         line('setup.local_api_locked', { status: res.status })
-        if (res.status !== 401) return 1
+        if (res.status !== 401) {
+            broker.stop()
+            return 1
+        }
     }
 
     if (waitForChannelUpMs > 0) {
@@ -102,12 +113,18 @@ const main = async (): Promise<number> => {
         } catch (error) {
             if (error instanceof TerminalError || error instanceof NotReadyError) {
                 line('setup.channel_not_up', { error: error.message })
+                broker.stop()
                 return 1
             }
             throw error
         }
     }
-    return 0
+
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => broker.stop())
+    const end = await broker.done
+    line('setup.leg_ended', end)
+    if (end.reason === 'stopped' || end.state === 'CLOSED') return 0
+    return end.state === 'LIMIT_EXCEEDED' ? 2 : 1
 }
 
 void main()

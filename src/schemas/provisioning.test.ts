@@ -32,7 +32,6 @@ describe('ConfigurationBundleSchema', () => {
         ['bad nonce length', { sessionNonce: randomBytes(16).toString('base64url') }],
         ['non-base64url nonce', { sessionNonce: 'not*base64url!' }],
         ['bad relay endpoint scheme', { relay: { endpoint: 'ftp://relay', sessionId: 's', token: 't' } }],
-        ['bad bma endpoint scheme', { bma: { endpoint: 'wss://bma', credential: 'c' } }],
         ['non-PEM org key', { peerOrgPublicKey: 'MIIB...' }],
         ['zero generation', { keyGeneration: 0 }],
         ['negative cap', { caps: { maxRounds: -1 } }],
@@ -41,6 +40,12 @@ describe('ConfigurationBundleSchema', () => {
     ] as const)('rejects %s', (_label, overrides) => {
         const result = parse({ ...makeBundle(), ...overrides })
         expect(result.success).toBe(false)
+    })
+
+    it('carries no Management App endpoint or credential: a bundle that still sends one has it dropped', () => {
+        const result = parse({ ...makeBundle(), bma: { endpoint: 'https://bma.test', credential: 'c' } })
+        expect(result.success).toBe(true)
+        if (result.success) expect(result.data).not.toHaveProperty('bma')
     })
 
     it('reports issue paths', () => {

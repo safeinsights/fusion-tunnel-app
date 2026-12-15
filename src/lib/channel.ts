@@ -7,7 +7,7 @@ import { log, errorFields } from '@/lib/logger'
 import { encodePrologue, prologueInputsFor } from '@/lib/noise/prologue'
 import { HandshakeFailedError, NoiseSession, PeerIdentityMismatchError } from '@/lib/noise/session'
 import { RelayClient, type RelayClientOptions } from '@/lib/relay-client'
-import type { VerifiedPeer } from '@/lib/bma/verify-peer-key'
+import type { VerifiedPeer } from '@/lib/verify-peer-key'
 import type { TerminalCode } from '@/local-api'
 import type { CapsMeter } from '@/reliability/caps'
 import { Delivery, LimitExceededError, type DeliveryEvent, type VerifiedClose } from '@/reliability/delivery'
@@ -15,7 +15,7 @@ import type { Frame, PeerHeader } from '@/relay-protocol'
 import type { ConfigurationBundle } from '@/schemas/provisioning'
 
 // The channel orchestrator: one relay attachment, one Noise_IK session (per epoch) and one
-// Delivery, driven by the lifecycle machine. The peer's verified key arrives from the BMA client
+// Delivery, driven by the lifecycle machine. The peer's verified key arrives from the Setup App (Control)
 // (or the test harness) via setPeer(); the relay's PEER frames say when the peer is attached and
 // with which fingerprint. A fingerprint we did not handshake with means the peer restarted: the
 // session is torn down and the caller re-fetches the key and re-handshakes. The destination

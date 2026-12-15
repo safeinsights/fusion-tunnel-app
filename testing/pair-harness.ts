@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { v4 as uuidv4 } from 'uuid'
-import type { VerifiedPeer } from '@/lib/bma/verify-peer-key'
+import type { VerifiedPeer } from '@/lib/verify-peer-key'
 import type { ConfigurationBundle, Role } from '@/schemas/provisioning'
 import { FakeRelay, type FakeRelayOptions } from '@/testing/fake-relay'
 import { api, makeBundle, startTunnel, type ApiResult, type RunningTunnel } from '@/testing/fixtures'

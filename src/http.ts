@@ -25,6 +25,7 @@ export type ApiErrorCode =
     | 'NOT_READY'
     | 'CONFLICT'
     | 'VALIDATION'
+    | 'PEER_KEY_REJECTED'
     | 'NOT_FOUND'
     | 'TOO_LARGE'
     | 'BACKPRESSURE'
@@ -142,10 +143,10 @@ export const createHttpServer = (router: Router, options: { maxBodyBytes: number
         }
     })
 
-export const listen = (server: http.Server, port: number): Promise<number> =>
+export const listen = (server: http.Server, port: number, host?: string): Promise<number> =>
     new Promise((resolve, reject) => {
         server.once('error', reject)
-        server.listen(port, () => {
+        server.listen(port, host, () => {
             server.off('error', reject)
             const address = server.address()
             resolve(typeof address === 'object' && address ? address.port : port)
