@@ -63,8 +63,8 @@ export type BrokerOptions = {
     tokenRefreshLeadMs?: number
     /** Give up once the tunnel has been unreachable for this many consecutive polls. */
     maxUnreachablePolls?: number
-    /** Longest wait between relay-token deliveries the tunnel keeps refusing (doubling from pollMs). */
-    tokenRetryMaxMs?: number
+    /** Longest wait between deliveries (relay token or peer key) the tunnel keeps refusing, doubling from pollMs. */
+    refusalRetryMaxMs?: number
     /**
      * Bound on every request the broker makes. The steps of a poll run one after another, so a call
      * left to hang would hold up token refresh and status with it.
@@ -79,8 +79,8 @@ export type BrokerEnd = { reason: 'terminal' | 'shutdown' | 'stopped' | 'tunnel_
 export type Broker = {
     stop(): void
     /**
-     * Resolves when the terminal report has been forwarded, the tunnel was stopped (`shutdown`: its
-     * last report forwarded) or is gone or replaced, or stop() was called.
+     * Resolves when the terminal report has been forwarded and acknowledged, the tunnel was stopped
+     * (`shutdown`: likewise) or is gone or replaced, or stop() was called.
      */
     done: Promise<BrokerEnd>
 }
@@ -91,8 +91,8 @@ export const BROKER_DEFAULTS = Object.freeze({
     tokenRefreshLeadMs: 120_000,
     maxUnreachablePolls: 10,
     requestTimeoutMs: 5_000,
-    /** Longest wait between relay-token deliveries the tunnel keeps refusing. */
-    tokenRetryMaxMs: 60_000,
+    /** Longest wait between deliveries the tunnel keeps refusing. */
+    refusalRetryMaxMs: 60_000,
 })
 
 export class FakeSetupApp {
@@ -216,8 +216,12 @@ export class FakeSetupApp {
             finish(result)
         }
 
-        /** Highest directory generation already handed to the tunnel, accepted or not. */
-        let deliveredGeneration = 0
+        /**
+         * The blob last handed to the tunnel and how that went. Compared whole, never by generation:
+         * the number is unsigned, so "nothing at or below the highest one offered" would let one bad
+         * directory answer block every genuine key after it.
+         */
+        let offered: { blob: string; status: number; tries: number; retryAt: number } | undefined
         let unreachable = 0
         let lastForwardAt = 0
         /** Whether this tunnel has ever answered as configured; one that stops doing so was replaced. */
@@ -230,9 +234,13 @@ export class FakeSetupApp {
         /** The flag last forwarded: the tunnel offers it again until the acknowledgement lands. */
         let forwardedSeq: number | undefined
         let unacked: number | undefined
+        /** The final report is forwarded; what is left is to acknowledge it, which releases the tunnel's exit. */
+        let ending: BrokerEnd | undefined
         /** A refused relay token is not retried every poll: each try mints a session at the Management App. */
         let tokenRefusals = 0
         let tokenRetryAt = 0
+
+        const backoff = (tries: number) => Math.min(tuning.pollMs * 2 ** tries, tuning.refusalRetryMaxMs)
 
         const brokerPeerKey = async (status: LocalStatusResponse): Promise<void> => {
             // Until the channel is up the peer may re-provision without any presence change reaching the
@@ -244,17 +252,22 @@ export class FakeSetupApp {
             if (res.status === 204) return
             if (res.status !== 200) throw new Error(`peer-key returned ${res.status}`)
             const blob = PeerKeyResponseSchema.parse(await res.json())
-            if (blob.generation <= deliveredGeneration) return
-            if (status.awaitingPeerGeneration !== undefined && blob.generation < status.awaitingPeerGeneration) return
+            const key = JSON.stringify(blob)
+            if (offered?.blob === key) {
+                // Failed verification: the same bytes will fail again. Only a different blob is worth offering.
+                if (offered.status === 422 || offered.status === 400) return
+                if (offered.status === 200 && status.report?.peerGeneration === blob.generation) return
+                // Refused for a reason that can pass (the relay has not shown this key yet), or since
+                // displaced in the tunnel by some other key.
+                if (Date.now() < offered.retryAt) return
+            }
             const delivered = await local('POST', '/local/peer-key', blob)
             const refusal =
                 delivered.status === 409
                     ? ((await delivered.json().catch(() => ({}))) as { reason?: string }).reason
                     : undefined
-            // A rejected blob is not offered again: the directory has to publish a newer one. One the
-            // tunnel merely had no use for yet (channel up, no restart signalled) may be asked for later.
-            const final = delivered.status === 200 || delivered.status === 422 || delivered.status === 409
-            if (final && refusal !== 'not_awaiting') deliveredGeneration = blob.generation
+            const tries = offered?.blob === key ? offered.tries + 1 : 1
+            offered = { blob: key, status: delivered.status, tries, retryAt: Date.now() + backoff(tries) }
             emit(delivered.status === 200 ? 'broker.peer_key_delivered' : 'broker.peer_key_refused', {
                 legId: request.legId,
                 generation: blob.generation,
@@ -264,14 +277,17 @@ export class FakeSetupApp {
         }
 
         const brokerRelayToken = async (status: LocalStatusResponse): Promise<void> => {
-            if (!status.relayTokenExpiresAt) return
-            if (Date.parse(status.relayTokenExpiresAt) - tuning.tokenRefreshLeadMs > Date.now()) return
+            // The relay refused the token the tunnel holds: replace it now, whatever its expiry claims.
+            if (!status.relayTokenRefused) {
+                if (!status.relayTokenExpiresAt) return
+                if (Date.parse(status.relayTokenExpiresAt) - tuning.tokenRefreshLeadMs > Date.now()) return
+            }
             if (Date.now() < tokenRetryAt) return
             const session = await this.relaySession(request, tuning.requestTimeoutMs)
             const delivered = await local('POST', '/local/relay-token', { relayToken: session.relayToken })
             if (delivered.status !== 200) {
                 const body = (await delivered.json().catch(() => ({}))) as { reason?: string }
-                tokenRetryAt = Date.now() + Math.min(tuning.pollMs * 2 ** ++tokenRefusals, tuning.tokenRetryMaxMs)
+                tokenRetryAt = Date.now() + backoff(++tokenRefusals)
                 emit('broker.relay_token_refused', {
                     legId: request.legId,
                     status: delivered.status,
@@ -353,16 +369,22 @@ export class FakeSetupApp {
                     unacked = sending.seq
                 })
                 if (unsent !== sending) {
-                    if (sending.report.terminal) return end({ reason: 'terminal', state: sending.report.state })
-                    if (sending.report.reason === 'shutdown')
-                        return end({ reason: 'shutdown', state: sending.report.state })
+                    const { terminal, reason, state } = sending.report
+                    if (terminal) ending = { reason: 'terminal', state }
+                    else if (reason === 'shutdown') ending = { reason: 'shutdown', state }
                 }
+            }
+            if (ending) {
+                // The tunnel holds its exit for this acknowledgement; one already gone needs none.
+                if (status?.report && !replaced) await attempt('status-ack', acknowledge)
+                else unacked = undefined
+                if (unacked === undefined) return end(ending)
             }
             if (replaced || unreachable >= tuning.maxUnreachablePolls) {
                 // Its last flagged report outlives the tunnel: keep offering it for as long again.
                 if (!unsent || ++orphanedPolls >= tuning.maxUnreachablePolls) return end({ reason: 'tunnel_gone' })
             }
-            if (status?.report && !replaced) await attempt('status-ack', acknowledge)
+            if (!ending && status?.report && !replaced) await attempt('status-ack', acknowledge)
             if (!stopped) timer = setTimeout(() => void tick(), tuning.pollMs)
         }
         void tick()

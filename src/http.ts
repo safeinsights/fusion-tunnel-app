@@ -117,10 +117,18 @@ const send = (res: http.ServerResponse, out: Res): void => {
 
 export const createHttpServer = (router: Router, options: { maxBodyBytes: number }): http.Server =>
     http.createServer(async (req, res) => {
-        const path = new URL(req.url ?? '/', 'http://tunnel').pathname
         const method = req.method ?? 'GET'
+        let path: string
+        let matched: ReturnType<Router['match']>
         try {
-            const matched = router.match(method, path)
+            path = new URL(req.url ?? '/', 'http://tunnel').pathname
+            matched = router.match(method, path)
+        } catch {
+            // A target such as `//` or `%` does not parse. Reachable without a token, and an escape from
+            // this async listener is an unhandled rejection, which ends the process.
+            return send(res, error(400, 'VALIDATION', 'malformed request target'))
+        }
+        try {
             if (!matched) return send(res, error(404, 'NOT_FOUND', 'not found'))
             let body: unknown
             if (method !== 'GET' && method !== 'HEAD') {

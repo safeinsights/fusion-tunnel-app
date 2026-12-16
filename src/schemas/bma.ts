@@ -2,7 +2,7 @@ import { sign as rsaSign, verify as rsaVerify, createPublicKey, type KeyObject }
 import { z } from 'zod'
 import { STATES } from '@/lib/lifecycle'
 import { BudgetSchema, TerminalCodeSchema } from '@/local-api'
-import { EpochTagSchema } from '@/schemas/channel'
+import { EpochTagSchema, MAX_KEY_GENERATION } from '@/schemas/channel'
 import { CapsConsumedSchema, RoleSchema } from '@/schemas/provisioning'
 
 // Management-App (BMA) fusion contract (owned here — plan §0.3; the BMA team implements against
@@ -40,7 +40,7 @@ export type KeyBlob = z.infer<typeof KeyBlobSchema>
 /** PUT /tunnel/keys — Setup App, org-JWT. Append-only; the directory assigns the generation. */
 export const PublishKeyRequestSchema = KeyBlobSchema.extend({ studyId: Id, jobId: Id, legId: Id })
 export type PublishKeyRequest = z.infer<typeof PublishKeyRequestSchema>
-export const PublishKeyResponseSchema = z.object({ generation: z.int().positive() })
+export const PublishKeyResponseSchema = z.object({ generation: z.int().positive().max(MAX_KEY_GENERATION) })
 
 /**
  * GET /tunnel/peer-key?studyId=&legId= — Setup App, org-JWT, a party of the leg only. 204 until the
@@ -53,7 +53,8 @@ export const PeerKeyResponseSchema = KeyBlobSchema.extend({
     legId: Id,
     /** The publishing org — must equal the pinned peerOrgSlug; the verifier never trusts its key from here. */
     orgSlug: OrgSlug,
-    generation: z.int().positive(),
+    /** Assigned by the directory and NOT covered by `keySignature`: it orders keys, it proves nothing. */
+    generation: z.int().positive().max(MAX_KEY_GENERATION),
 })
 export type PeerKeyResponse = z.infer<typeof PeerKeyResponseSchema>
 

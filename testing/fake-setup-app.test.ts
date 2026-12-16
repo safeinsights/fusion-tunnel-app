@@ -4,9 +4,10 @@ import { v4 as uuidv4 } from 'uuid'
 import { FakeBma } from '@/testing/fake-bma'
 import { FakeRelay } from '@/testing/fake-relay'
 import { FakeSetupApp, type Broker, type BrokerOptions } from '@/testing/fake-setup-app'
-import { api, makeOrgKey, startTunnel, type OrgKeypair, type RunningTunnel } from '@/testing/fixtures'
+import { createIdentity } from '@/lib/identity'
+import { api, makeOrgKey, PROVISION_TOKEN, startTunnel, type OrgKeypair, type RunningTunnel } from '@/testing/fixtures'
 import { poll200, until } from '@/testing/pair-harness'
-import { testBmaKey } from '@/testing/relay-tokens'
+import { makeBmaKey, mintRelayToken, testBmaKey } from '@/testing/relay-tokens'
 import { signKeyBlob, StatusReportSchema, type StatusReport } from '@/schemas/bma'
 
 // Brokered bring-up (v2 §17): the harness Setup Apps provision two tunnels through the fake BMA and
@@ -380,6 +381,89 @@ describe('Setup App broker end to end', () => {
         },
     )
 
+    it('one bad directory answer with a huge generation does not block later keys', { timeout: 20_000 }, async () => {
+        const source = await tunnel()
+        const studyId = `study-${uuidv4()}`
+        // the directory once serves the hub's slot with a blob that cannot verify, numbered far ahead
+        const bogus = createIdentity()
+        let lies = 1
+        const fetchImpl: typeof fetch = (input, init) => {
+            if (String(input).includes('/tunnel/peer-key') && lies-- > 0) {
+                const row = { studyId, jobId: 'job-hub', legId: 'leg-a', orgSlug: 'si-hub', generation: 4_000_000_000 }
+                return Promise.resolve(
+                    Response.json({ ...row, ...bogus.toIdentityResponse(), keySignature: 'AAAA' }, { status: 200 }),
+                )
+            }
+            return fetch(input, init)
+        }
+        setupA = new FakeSetupApp('dp-a', dpA, bma.url, fetchImpl)
+        await provision(source, studyId, 'source')
+        const refused = () => events.find((e) => e.event === 'broker.peer_key_refused')
+        await until(refused, 5000, 'the refusal')
+        expect(refused()!.fields.status).toBe(422)
+        await provision(await tunnel(), studyId, 'destination')
+        expect(await source.tunnel.lifecycle.waitFor('CHANNEL_UP', { timeoutMs: 10_000 })).toBe('CHANNEL_UP')
+    })
+
+    it('puts the genuine key back when another one was delivered over it', { timeout: 20_000 }, async () => {
+        const source = await tunnel()
+        const studyId = `study-${uuidv4()}`
+        await provision(source, studyId, 'source')
+        // a genuine but dead key of the hub's, renumbered by whoever else holds the provisioning bearer
+        const dead = createIdentity()
+        const ids = { studyId, jobId: 'job-hub', legId: 'leg-a' }
+        const { connectionId, publicKey, popKey } = dead
+        const keySignature = signKeyBlob(hub.privateKey, { ...ids, connectionId, publicKey, popKey })
+        const res = await api(source.baseUrl, PROVISION_TOKEN).post('/local/peer-key', {
+            ...ids,
+            orgSlug: 'si-hub',
+            generation: 2 ** 32 - 1,
+            ...dead.toIdentityResponse(),
+            keySignature: keySignature.toString('base64url'),
+        })
+        expect(res.status).toBe(200)
+        const destination = await tunnel()
+        await provision(destination, studyId, 'destination')
+        expect(await source.tunnel.lifecycle.waitFor('CHANNEL_UP', { timeoutMs: 10_000 })).toBe('CHANNEL_UP')
+        expect(source.tunnel.channel!.verifiedPeer?.connectionId).toBe(destination.tunnel.identity.connectionId)
+    })
+
+    it('replaces a relay token the relay refused, long before its expiry', { timeout: 20_000 }, async () => {
+        const { source } = await provisionPair()
+        const { identity, bundle, channel } = source.tunnel
+        const forged = mintRelayToken({
+            relaySessionId: bundle!.relay.sessionId,
+            role: 'source',
+            fingerprint: identity.fingerprint,
+            popKey: identity.popKey,
+            key: makeBmaKey(),
+            expiresInS: 950,
+        })
+        const setup = api(source.baseUrl, PROVISION_TOKEN)
+        expect((await setup.post('/local/relay-token', { relayToken: forged })).status).toBe(200)
+        channel!.relay.terminate()
+        await until(() => (channel!.relay.admitted ? undefined : true), 2000, 'the drop')
+        await until(() => (channel!.relay.admitted ? true : undefined), 10_000, 're-admission')
+        expect(source.tunnel.lifecycle.state).toBe('CHANNEL_UP')
+        expect(events.some((e) => e.event === 'broker.relay_token_delivered')).toBe(true)
+    })
+
+    it(
+        'acknowledges the terminal report, so the tunnel need not wait out its handover',
+        { timeout: 20_000 },
+        async () => {
+            const { source, src } = await provisionPair()
+            const exited = new Promise<number>((resolve) =>
+                installExitPolicy(source.tunnel, { exit: resolve, graceMs: 5, reportTimeoutMs: 60_000 }),
+            )
+            bma.failNext('/tunnel/status', 3)
+            source.tunnel.lifecycle.fail('ERRORED', 'test-induced failure')
+            expect(await exited).toBe(1)
+            expect(bma.reports.some((r) => r.role === 'source' && r.reason === 'terminal')).toBe(true)
+            expect(await src.broker.done).toEqual({ reason: 'terminal', state: 'ERRORED' })
+        },
+    )
+
     it('gives up once the tunnel is gone', { timeout: 20_000 }, async () => {
         const source = await tunnel()
         const { broker } = await provision(source, `study-${uuidv4()}`, 'source', {}, { maxUnreachablePolls: 3 })
@@ -440,10 +524,7 @@ describe('Setup App broker end to end', () => {
             bma.failNext('/tunnel/status', 5)
             source.tunnel.lifecycle.fail('ERRORED', 'test-induced failure')
             // the broker has the terminal report in hand, and its first forward of it fails
-            await source.tunnel.control!.finalRead()
-            const failures = () => events.filter((e) => e.event === 'broker.request_failed').length
-            const before = failures()
-            await until(() => (failures() > before ? true : undefined), 5000, 'a failed forward')
+            await until(failed('status'), 5000, 'a failed forward')
             bent.replaced = true
             expect(await broker.done).toEqual({ reason: 'terminal', state: 'ERRORED' })
             expect(bma.reports.at(-1)).toMatchObject({ reason: 'terminal', state: 'ERRORED' })

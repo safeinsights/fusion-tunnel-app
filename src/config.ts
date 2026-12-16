@@ -40,7 +40,7 @@ export const TUNING_DEFAULTS = Object.freeze({
     /** Keep the local API up this long after a terminal state so the RC can read the terminal body. */
     exitGraceMs: 5_000,
     /**
-     * How long a tunnel that has ended waits for the Setup App to read its final status. Must exceed
+     * How long a tunnel that has ended waits for the Setup App to acknowledge its final status. Must exceed
      * the Setup App's poll interval plus its slowest Management App call.
      */
     statusHandoverMs: 30_000,
@@ -49,6 +49,12 @@ export const TUNING_DEFAULTS = Object.freeze({
      * signature, so this is what stops a forged one from outliving every genuine replacement.
      */
     relayTokenMaxLifetimeMs: 15 * 60 * 1000,
+    /**
+     * How long the relay may keep refusing this tunnel's tokens before the leg ends. Long enough to
+     * ride out a Management App outage that delays a replacement; past it the leg fails loudly
+     * rather than sitting in CHANNEL_UP with no relay.
+     */
+    relayRefusedMaxMs: 15 * 60 * 1000,
 })
 
 export type Tuning = { -readonly [K in keyof typeof TUNING_DEFAULTS]: number }
@@ -73,6 +79,7 @@ export const TUNING_ENV: Readonly<Record<keyof Tuning, string>> = Object.freeze(
     exitGraceMs: 'FUSION_EXIT_GRACE_MS',
     statusHandoverMs: 'FUSION_STATUS_HANDOVER_MS',
     relayTokenMaxLifetimeMs: 'FUSION_RELAY_TOKEN_MAX_LIFETIME_MS',
+    relayRefusedMaxMs: 'FUSION_RELAY_REFUSED_MAX_MS',
 })
 
 type Env = Record<string, string | undefined>
