@@ -19,6 +19,7 @@ import {
     type LocalStatusResponse,
     type PeerKeyDeliveryResponse,
     type RelayTokenDeliveryResponse,
+    type StatusAckResponse,
 } from '@/schemas/broker'
 import { ConfigurationBundleSchema, type ConfigurationBundle } from '@/schemas/provisioning'
 
@@ -237,8 +238,9 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
         if (denied) return denied
         const parsed = parseBody(req, StatusAckSchema)
         if (!parsed.ok) return parsed.res
-        control?.acknowledge(parsed.data.reportSeq)
-        return ok({ state: lifecycle.state })
+        const acknowledged = control?.acknowledge(parsed.data.reportSeq) ?? false
+        const body: StatusAckResponse = { state: lifecycle.state, acknowledged }
+        return ok(body)
     })
     router.register('POST', '/local/peer-key', (req) => {
         const denied = provisioning(req) ?? brokered()
