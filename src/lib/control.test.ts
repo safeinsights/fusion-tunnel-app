@@ -397,6 +397,44 @@ describe('brokered local routes', () => {
         expect(exits).toEqual([0])
     })
 
+    it('does not exit on the acknowledgement of a shutdown report that spend has overtaken', async () => {
+        const { setup, tunnel } = await start(false)
+        tunnel.configure(makeBundle({ relay: RELAY, role: 'source', caps: { maxRounds: 10 } }))
+        await setup.get('/local/status')
+        const exits: number[] = []
+        const policy = installExitPolicy(tunnel, { exit: (c) => exits.push(c), graceMs: 5, reportTimeoutMs: 10_000 })
+        const stopping = policy.shutdown('SIGTERM')
+        const ack = (reportSeq: number) => setup.post('/local/status/ack', { reportSeq })
+        const first = (await setup.get('/local/status')).body
+        expect(first.report).toMatchObject({ reason: 'shutdown', caps: { consumed: { rounds: 0 } } })
+        // the channel is still up while the report is being forwarded, and a query is served
+        tunnel.caps!.recordQuery(1)
+        expect((await ack(first.reportSeq)).body.acknowledged).toBe(false)
+        await new Promise((r) => setTimeout(r, 80))
+        expect(exits).toEqual([])
+
+        const second = (await setup.get('/local/status')).body
+        expect(second.report).toMatchObject({ reason: 'shutdown', caps: { consumed: { rounds: 1 } } })
+        expect(second.reportSeq).toBeGreaterThan(first.reportSeq)
+        expect((await ack(second.reportSeq)).body.acknowledged).toBe(true)
+        await stopping
+        expect(exits).toEqual([0])
+    })
+
+    it('says when an acknowledgement is for a report a newer one has replaced', async () => {
+        const { setup, tunnel } = await start()
+        tunnel.control!.flagShutdown()
+        const shutdown = (await setup.get('/local/status')).body
+        tunnel.lifecycle.fail('ERRORED', 'boom')
+        const stale = await setup.post('/local/status/ack', { reportSeq: shutdown.reportSeq })
+        expect(stale.status).toBe(200)
+        expect(stale.body).toEqual({ state: 'ERRORED', acknowledged: false })
+        const terminal = (await setup.get('/local/status')).body
+        const ack = () => setup.post('/local/status/ack', { reportSeq: terminal.reportSeq })
+        expect((await ack()).body.acknowledged).toBe(true)
+        expect((await ack()).body.acknowledged).toBe(true)
+    })
+
     it('does not wait on a stop signal when nothing has been reading status', async () => {
         const { tunnel } = await start()
         const exits: number[] = []
@@ -440,7 +478,37 @@ describe('a relay token the relay refuses', () => {
         expect(await status()).not.toHaveProperty('relayTokenRefused')
         await until(() => (tunnel.channel!.relay.admitted ? true : undefined))
         expect(tunnel.lifecycle.state).toBe('CHANNEL_UP')
+        // it expires later than the genuine one, so only the memory of the refusal keeps it out
+        expect((await deliver(forged)).body.reason).toBe('refused')
         await pair.close()
+    })
+
+    it('does not end the leg over a token that has since been replaced', async () => {
+        const running = await startTunnel({ env: { FUSION_RELAY_REFUSED_MAX_MS: '100' } })
+        const { tunnel } = running
+        const mint = (expiresInS: number) =>
+            mintRelayToken({
+                relaySessionId: RELAY.sessionId,
+                role: 'destination',
+                fingerprint: tunnel.identity.fingerprint,
+                popKey: tunnel.identity.popKey,
+                expiresInS,
+            })
+        const [old, replacement] = [mint(600), mint(700)]
+        tunnel.configure(makeBundle({ relay: { ...RELAY, token: old } }))
+        // Nothing dials before a peer key arrives, so these are the only refusals the tunnel sees.
+        const refuse = (token: string) => tunnel.channel!.relay.emit('tokenRefused', token, 'AUTH_TOKEN_INVALID')
+        refuse(old)
+        // the replacement lands while a dial with the old token is under way, and that dial is refused
+        expect(tunnel.control!.setRelayToken(replacement).ok).toBe(true)
+        await new Promise((r) => setTimeout(r, 150))
+        refuse(old)
+        expect(tunnel.lifecycle.state).toBe('CONFIGURED')
+        expect(tunnel.control!.readStatus()).not.toHaveProperty('relayTokenRefused')
+        refuse(replacement)
+        expect(tunnel.lifecycle.state).toBe('ERRORED')
+        tunnel.stop()
+        await running.close()
     })
 
     it('ends the leg when nothing better ever arrives', { timeout: 20_000 }, async () => {

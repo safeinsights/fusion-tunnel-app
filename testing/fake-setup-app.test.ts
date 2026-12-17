@@ -482,9 +482,13 @@ describe('Setup App broker end to end', () => {
 
     // A Setup App whose view of the tunnel and the Management App the test can bend.
     const bendable = () => {
-        const bent = { replaced: false, hangPeerKey: false }
+        const bent: { replaced: boolean; hangPeerKey: boolean; onForward?: (report: StatusReport) => void } = {
+            replaced: false,
+            hangPeerKey: false,
+        }
         const fetchImpl: typeof fetch = (input, init) => {
             const url = String(input)
+            if (url.endsWith('/tunnel/status')) bent.onForward?.(JSON.parse(String(init!.body)) as StatusReport)
             if (bent.replaced && url.endsWith('/local/status')) {
                 return Promise.resolve(Response.json({ state: 'AWAITING_CONFIG' }))
             }
@@ -521,15 +525,50 @@ describe('Setup App broker end to end', () => {
             const source = await tunnel()
             const broker = await brokerWith(app, source)
             await until(() => (bma.reports.length > 0 ? true : undefined), 5000, 'a first report')
+            // Not just any failed forward: an interval report can fail first, with the terminal one unread.
+            let tried = false
+            bent.onForward = (report) => {
+                tried ||= report.reason === 'terminal'
+            }
             bma.failNext('/tunnel/status', 5)
             source.tunnel.lifecycle.fail('ERRORED', 'test-induced failure')
-            // the broker has the terminal report in hand, and its first forward of it fails
-            await until(failed('status'), 5000, 'a failed forward')
+            await until(() => (tried ? true : undefined), 5000, 'a forward of the terminal report')
             bent.replaced = true
             expect(await broker.done).toEqual({ reason: 'terminal', state: 'ERRORED' })
             expect(bma.reports.at(-1)).toMatchObject({ reason: 'terminal', state: 'ERRORED' })
         },
     )
+
+    // What happens in the tunnel while its shutdown report is on the way to the Management App.
+    const stopWhile = async (duringForward: (source: RunningTunnel) => void) => {
+        const { bent, app } = bendable()
+        const source = await tunnel()
+        const broker = await brokerWith(app, source)
+        await until(() => (bma.reports.length > 0 ? true : undefined), 5000, 'a first report')
+        bent.onForward = (report) => {
+            if (report.reason !== 'shutdown') return
+            bent.onForward = undefined
+            duringForward(source)
+        }
+        const policy = installExitPolicy(source.tunnel, { exit: () => undefined, graceMs: 5 })
+        const startedAt = Date.now()
+        await policy.shutdown('SIGTERM')
+        // released by an acknowledgement, not by the 10 s limit
+        expect(Date.now() - startedAt).toBeLessThan(5_000)
+        return broker.done
+    }
+
+    it('forwards the terminal report of a leg that ends during its shutdown', { timeout: 20_000 }, async () => {
+        const end = await stopWhile((source) => source.tunnel.lifecycle.fail('ERRORED', 'ended while stopping'))
+        expect(end).toEqual({ reason: 'terminal', state: 'ERRORED' })
+        expect(bma.reports.at(-1)).toMatchObject({ reason: 'terminal', terminal: { reason: 'ended while stopping' } })
+    })
+
+    it('reports cap spend made while the shutdown report was being forwarded', { timeout: 20_000 }, async () => {
+        const end = await stopWhile((source) => source.tunnel.caps!.recordQuery(1))
+        expect(end).toMatchObject({ reason: 'shutdown' })
+        expect(bma.reports.at(-1)).toMatchObject({ reason: 'shutdown', caps: { consumed: { rounds: 1 } } })
+    })
 
     it('ends when the tunnel it served answers as unconfigured', { timeout: 20_000 }, async () => {
         const { bent, app } = bendable()

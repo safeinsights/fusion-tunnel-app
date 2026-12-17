@@ -50,7 +50,9 @@ values to stall a leg, and that a read was too weak a signal for "reported":
   replacement (`relayTokenRefused`), no longer lets the refused token's expiry outrank a genuine one,
   and ends the leg after `FUSION_RELAY_REFUSED_MAX_MS` (15 min) of refusals instead of waiting in
   `CHANNEL_UP` with no relay.
-- **The exit is released by the acknowledgement** of the final report, not by a read of it.
+- **The exit is released by the acknowledgement** of the final report, not by a read of it. A stopping
+  tunnel serves queries until it exits, so an acknowledgement that spend, or the end of the leg, has
+  overtaken answers `acknowledged: false` and the tunnel offers a newer report first.
 - **`near_limit` covers all unreported spend**, not only the first crossing: spend the Management App
   has not heard of is spend a re-provision hands back.
 

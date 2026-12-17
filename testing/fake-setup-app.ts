@@ -17,7 +17,7 @@ import {
     signKeyBlob,
     type StatusReport,
 } from '@/schemas/bma'
-import { LocalStatusResponseSchema, type LocalStatusResponse } from '@/schemas/broker'
+import { LocalStatusResponseSchema, StatusAckResponseSchema, type LocalStatusResponse } from '@/schemas/broker'
 import { ORG_JWT_AUDIENCE } from '@/testing/fake-bma'
 import { PROVISION_TOKEN, type OrgKeypair } from '@/testing/fixtures'
 
@@ -310,7 +310,11 @@ export class FakeSetupApp {
             if (unacked === undefined) return
             const res = await local('POST', '/local/status/ack', { reportSeq: unacked })
             if (res.status !== 200) throw new Error(`status ack returned ${res.status}`)
+            const { acknowledged } = StatusAckResponseSchema.parse(await res.json())
             unacked = undefined
+            // Overtaken on its way to the Management App, by the end of the leg or by more cap spend:
+            // the tunnel has a newer final report, and the next poll collects it.
+            if (!acknowledged) ending = undefined
         }
 
         const attempt = async (step: string, fn: () => Promise<void>): Promise<void> => {
@@ -378,7 +382,7 @@ export class FakeSetupApp {
                 // The tunnel holds its exit for this acknowledgement; one already gone needs none.
                 if (status?.report && !replaced) await attempt('status-ack', acknowledge)
                 else unacked = undefined
-                if (unacked === undefined) return end(ending)
+                if (ending && unacked === undefined) return end(ending)
             }
             if (replaced || unreachable >= tuning.maxUnreachablePolls) {
                 // Its last flagged report outlives the tunnel: keep offering it for as long again.
