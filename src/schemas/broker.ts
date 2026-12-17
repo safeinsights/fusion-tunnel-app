@@ -30,7 +30,8 @@ export type PeerKeyDeliveryResponse = z.infer<typeof PeerKeyDeliveryResponseSche
 
 /**
  * POST /local/relay-token. The token must be for the session, role and key fingerprint of this
- * tunnel, unexpired, and not expire before the one it replaces (409 otherwise).
+ * tunnel, unexpired, and not expire before the one it replaces (409 otherwise). Once the relay has refused
+ * the held token the last rule is dropped, and that exact token is not taken again.
  */
 export const RelayTokenDeliverySchema = z.object({ relayToken: z.string().min(1).max(8192) })
 export type RelayTokenDelivery = z.infer<typeof RelayTokenDeliverySchema>
@@ -42,7 +43,8 @@ export type RelayTokenDeliveryResponse = z.infer<typeof RelayTokenDeliveryRespon
  * GET /local/status. Strict, like the report it carries: nothing here can hold payload content.
  * `report.reason` other than `interval` means "forward this one now". It comes with a `reportSeq`
  * and is offered again on every read, with current counters, until that number is acknowledged on
- * POST /local/status/ack. `terminal` and `shutdown` are final and stay whatever is acknowledged.
+ * POST /local/status/ack. `terminal` and `shutdown` are final: they stay, and acknowledging one is
+ * what lets the tunnel exit. A read alone does not, so acknowledge only what has been forwarded.
  */
 export const LocalStatusResponseSchema = z.strictObject({
     state: z.enum(STATES),
@@ -51,12 +53,16 @@ export const LocalStatusResponseSchema = z.strictObject({
     /** Present while `report.reason` is flagged; the number to acknowledge once it is forwarded. */
     reportSeq: z.int().positive().optional(),
     /**
-     * The attention flag (v2 §17.4 b): the tunnel cannot proceed until it is handed the peer's key
-     * at this directory generation or newer. 1 before the first key; last + 1 after a peer restart.
+     * The attention flag (v2 §17.4 b): the tunnel cannot proceed until it is handed the peer's key.
+     * Normally 1 before the first key and last + 1 after a peer restart, but the number is a hint:
+     * generations are unsigned, so offer whatever the directory serves that the tunnel does not
+     * hold (`report.peerGeneration`) and let the tunnel decide.
      */
     awaitingPeerGeneration: z.int().positive().optional(),
     /** Expiry of the relay token the tunnel currently holds, so a restarted Setup App knows when to refresh. */
     relayTokenExpiresAt: z.iso.datetime().optional(),
+    /** Present when the relay refused the held token: deliver a fresh one now, whatever its expiry says. */
+    relayTokenRefused: z.literal(true).optional(),
 })
 export type LocalStatusResponse = z.infer<typeof LocalStatusResponseSchema>
 

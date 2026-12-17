@@ -37,6 +37,27 @@ that expires later than the issuer's lifetime allows (`FUSION_RELAY_TOKEN_MAX_LI
 without that bound, a forged token with a distant expiry would be held and every genuine
 replacement refused as older.
 
+## Revised after the security review (0.1.1, 2026-12-16)
+
+The review found that whoever holds the provisioning bearer could use two unsigned or unverifiable
+values to stall a leg, and that a read was too weak a signal for "reported":
+
+- **A key's generation is not signed.** It still orders keys, but the relay showing a pin-verified
+  key attached outranks it, so a genuine blob renumbered to a huge value cannot shut out later keys.
+  A key the peer has moved on from is refused under any number unless the relay shows it. This gives
+  the relay no power over authenticity: the pin signature is checked first, always.
+- **Only the relay can judge a relay token.** When it refuses the held one, the tunnel asks for a
+  replacement (`relayTokenRefused`), no longer lets the refused token's expiry outrank a genuine one,
+  and ends the leg after `FUSION_RELAY_REFUSED_MAX_MS` (15 min) of refusals instead of waiting in
+  `CHANNEL_UP` with no relay.
+- **The exit is released by the acknowledgement** of the final report, not by a read of it.
+- **`near_limit` covers all unreported spend**, not only the first crossing: spend the Management App
+  has not heard of is spend a re-provision hands back.
+
+What remains: a holder of the provisioning bearer can still acknowledge a report it did not forward,
+configure a fresh tunnel first, or keep replacing a token or key until the leg fails. That credential
+is per enclave today and should be per tunnel.
+
 ## What it costs, and how the code answers §17.4
 
 - **(a) The Setup App is a runtime dependency.** If it stops, no peer key, token or status moves.

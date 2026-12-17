@@ -14,7 +14,8 @@ import {
     testOrgKey,
     type RunningTunnel,
 } from '@/testing/fixtures'
-import { mintRelayToken } from '@/testing/relay-tokens'
+import { startPair, until } from '@/testing/pair-harness'
+import { makeBmaKey, mintRelayToken, type MintOptions } from '@/testing/relay-tokens'
 
 // The brokered half of the provisioning API: everything the tunnel used to fetch from the
 // Management App now arrives from the Setup App over /local/*, and status leaves the same way.
@@ -225,21 +226,70 @@ describe('brokered local routes', () => {
         expect((await setup.post('/local/configure', bundleWith(600))).status).toBe(200)
     })
 
-    it('flags near_limit once: more traffic does not outrun the acknowledgement', async () => {
+    it('near a limit, flags any spend not yet acknowledged, under one number at a time', async () => {
         const { setup, tunnel } = await start(false)
         tunnel.configure(makeBundle({ relay: RELAY, role: 'source', caps: { maxRounds: 10 } }))
-        vi.spyOn(tunnel.caps!, 'nearLimit').mockReturnValue(true)
-        const deliver = () => tunnel.channel!.emit('delivery', { type: 'delivered', messageId: 'm', kind: 'query' })
-        deliver()
-        const offered = (await setup.get('/local/status')).body
-        expect(offered.report.reason).toBe('near_limit')
-        deliver()
-        expect((await setup.get('/local/status')).body.reportSeq).toBe(offered.reportSeq)
-        await setup.post('/local/status/ack', { reportSeq: offered.reportSeq })
-        deliver()
-        const after = (await setup.get('/local/status')).body
-        expect(after.report.reason).toBe('interval')
-        expect(after).not.toHaveProperty('reportSeq')
+        const status = async () => (await setup.get('/local/status')).body
+        const ack = (reportSeq: number) => setup.post('/local/status/ack', { reportSeq })
+        for (let i = 0; i < 8; i++) tunnel.caps!.recordQuery(1)
+        expect((await status()).report.reason).toBe('interval')
+
+        tunnel.caps!.recordQuery(1)
+        const first = await status()
+        expect(first.report).toMatchObject({ reason: 'near_limit', caps: { consumed: { rounds: 9 } } })
+        // spent after the broker's read and before its acknowledgement: still unreported
+        tunnel.caps!.recordQuery(1)
+        // a second reader seeing the newer count must not make the older acknowledgement cover it
+        expect((await status()).reportSeq).toBe(first.reportSeq)
+        await ack(first.reportSeq)
+        const second = await status()
+        expect(second.report).toMatchObject({ reason: 'near_limit', caps: { consumed: { rounds: 10 } } })
+        expect(second.reportSeq).toBeGreaterThan(first.reportSeq)
+        await ack(second.reportSeq)
+        expect((await status()).report.reason).toBe('interval')
+        // response bytes count too, not only delivered queries
+        tunnel.caps!.recordResponse(100)
+        expect((await status()).report.reason).toBe('near_limit')
+    })
+
+    it('refuses a generation the handshake cannot carry', async () => {
+        const { setup, tunnel } = await start()
+        expect((await setup.post('/local/peer-key', peerBlob(2 ** 32))).status).toBe(400)
+        expect((await setup.post('/local/peer-key', peerBlob(Number.MAX_SAFE_INTEGER))).status).toBe(400)
+        expect(tunnel.lifecycle.state).toBe('CONFIGURED')
+        expect((await setup.post('/local/peer-key', peerBlob(2 ** 32 - 1))).status).toBe(200)
+    })
+
+    it('a renumbered blob cannot shut out the key the relay shows attached', async () => {
+        const { setup, tunnel } = await start()
+        const current = createIdentity()
+        const renumbered = { ...peerBlob(1), generation: 2 ** 32 - 1 }
+        expect((await setup.post('/local/peer-key', renumbered)).status).toBe(200)
+        const genuine = peerBlob(2, current)
+        expect((await setup.post('/local/peer-key', genuine)).body.reason).toBe('stale_generation')
+
+        const { relay } = tunnel.channel!
+        vi.spyOn(relay, 'peerAttached', 'get').mockReturnValue(true)
+        relay.peer = { attached: true, fingerprint: current.fingerprint }
+        tunnel.control!.peerRejoined(current.fingerprint)
+        // still pin-verified: the relay's word replaces the ordering, never the signature
+        const forged = peerBlob(3, current, makeOrgKey())
+        expect((await setup.post('/local/peer-key', forged)).body.reason).toBe('bad_signature')
+        expect((await setup.post('/local/peer-key', genuine)).body).toMatchObject({ accepted: true, generation: 2 })
+        expect(tunnel.channel!.verifiedPeer?.connectionId).toBe(current.connectionId)
+        expect((await setup.get('/local/status')).body).not.toHaveProperty('awaitingPeerGeneration')
+    })
+
+    it('does not take a key the peer has moved on from again under a higher number', async () => {
+        const { setup, tunnel } = await start()
+        const old = peerBlob(1)
+        await setup.post('/local/peer-key', old)
+        tunnel.control!.peerRejoined(createIdentity().fingerprint)
+        const replay = await setup.post('/local/peer-key', { ...old, generation: 50 })
+        expect(replay.status).toBe(409)
+        expect(replay.body.reason).toBe('superseded')
+        expect((await setup.post('/local/peer-key', peerBlob(2))).body).toMatchObject({ accepted: true, generation: 2 })
+        expect((await setup.post('/local/peer-key', { ...old, generation: 51 })).body.reason).toBe('superseded')
     })
 
     it('ignores a stale PEER frame for a key already replaced, and stops asking once the channel is up', async () => {
@@ -312,7 +362,7 @@ describe('brokered local routes', () => {
         expect((await setup.post('/local/relay-token', { relayToken: 'x.y.z' })).status).toBe(409)
     })
 
-    it('holds its exit until a Setup App that is reading status has seen the terminal report', async () => {
+    it('holds its exit until the terminal report is acknowledged: reading it is not enough', async () => {
         const { setup, tunnel } = await start()
         await setup.get('/local/status')
         const exits: number[] = []
@@ -320,7 +370,11 @@ describe('brokered local routes', () => {
         tunnel.lifecycle.fail('ERRORED', 'boom')
         await new Promise((r) => setTimeout(r, 80))
         expect(exits).toEqual([])
-        expect((await setup.get('/local/status')).body.report.reason).toBe('terminal')
+        const status = (await setup.get('/local/status')).body
+        expect(status.report.reason).toBe('terminal')
+        await new Promise((r) => setTimeout(r, 80))
+        expect(exits).toEqual([])
+        await setup.post('/local/status/ack', { reportSeq: status.reportSeq })
         await new Promise((r) => setTimeout(r, 80))
         expect(exits).toEqual([1])
     })
@@ -336,6 +390,9 @@ describe('brokered local routes', () => {
         const status = (await setup.get('/local/status')).body
         expect(status.report).toMatchObject({ state: 'CONFIGURED', reason: 'shutdown' })
         expect(StatusReportSchema.safeParse(status.report).success).toBe(true)
+        await new Promise((r) => setTimeout(r, 80))
+        expect(exits).toEqual([])
+        await setup.post('/local/status/ack', { reportSeq: status.reportSeq })
         await stopping
         expect(exits).toEqual([0])
     })
@@ -346,5 +403,50 @@ describe('brokered local routes', () => {
         const policy = installExitPolicy(tunnel, { exit: (c) => exits.push(c), graceMs: 5, reportTimeoutMs: 10_000 })
         await policy.shutdown('SIGTERM')
         expect(exits).toEqual([0])
+    })
+})
+
+describe('a relay token the relay refuses', () => {
+    const FAST = { FUSION_RECONNECT_MIN_MS: '50', FUSION_RECONNECT_MAX_MS: '100' }
+
+    const heldForgery = async (env: Record<string, string> = {}) => {
+        const pair = await startPair({ env: FAST, sourceEnv: env })
+        await pair.connect()
+        const { tunnel, baseUrl } = pair.source
+        const setup = api(baseUrl, PROVISION_TOKEN)
+        const mint = (options: Partial<MintOptions> = {}) =>
+            mintRelayToken({
+                relaySessionId: pair.relaySessionId,
+                role: 'source',
+                fingerprint: tunnel.identity.fingerprint,
+                popKey: tunnel.identity.popKey,
+                ...options,
+            })
+        const deliver = (relayToken: string) => setup.post('/local/relay-token', { relayToken })
+        const forged = mint({ key: makeBmaKey(), expiresInS: 950 })
+        expect((await deliver(forged)).status).toBe(200)
+        expect((await deliver(mint())).body.reason).toBe('older')
+        tunnel.channel!.relay.terminate()
+        return { pair, tunnel, setup, mint, deliver, forged }
+    }
+
+    it('is flagged at once, and gives way to a genuine one that expires sooner', { timeout: 20_000 }, async () => {
+        const { pair, tunnel, setup, mint, deliver, forged } = await heldForgery()
+        const status = async () => (await setup.get('/local/status')).body
+        const flagged = await until(async () => ((await status()).relayTokenRefused ? status() : undefined))
+        expect(LocalStatusResponseSchema.safeParse(flagged).success).toBe(true)
+        expect((await deliver(forged)).body.reason).toBe('refused')
+        expect((await deliver(mint())).status).toBe(200)
+        expect(await status()).not.toHaveProperty('relayTokenRefused')
+        await until(() => (tunnel.channel!.relay.admitted ? true : undefined))
+        expect(tunnel.lifecycle.state).toBe('CHANNEL_UP')
+        await pair.close()
+    })
+
+    it('ends the leg when nothing better ever arrives', { timeout: 20_000 }, async () => {
+        const { pair, tunnel } = await heldForgery({ FUSION_RELAY_REFUSED_MAX_MS: '400' })
+        expect(await tunnel.lifecycle.waitFor('ERRORED', { timeoutMs: 5_000 })).toBe('ERRORED')
+        expect(tunnel.lifecycle.history.at(-1)!.reason).toBe('the relay kept refusing the relay token')
+        await pair.close()
     })
 })

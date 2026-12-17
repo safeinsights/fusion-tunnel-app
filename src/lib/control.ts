@@ -8,8 +8,9 @@ import { log } from '@/lib/logger'
 import { verifyPeerKey, type PeerKeyRejection, type VerifiedPeer } from '@/lib/verify-peer-key'
 import type { CapsMeter } from '@/reliability/caps'
 import type { PeerKeyResponse, StatusReport } from '@/schemas/bma'
+import { MAX_KEY_GENERATION } from '@/schemas/channel'
 import type { LocalStatusResponse } from '@/schemas/broker'
-import type { ConfigurationBundle } from '@/schemas/provisioning'
+import type { CapsConsumed, ConfigurationBundle } from '@/schemas/provisioning'
 
 // What the tunnel needs from the Management App, held for the Setup App to supply and collect over
 // /local/* (v2 §17): the peer's key (verified here against the pinned peer-org key), the current
@@ -26,6 +27,10 @@ export type ControlDeps = {
     verifiedPeer: (peer: VerifiedPeer) => void
     /** Longest life the issuer gives a relay token; one that expires later than this is refused. */
     relayTokenMaxLifetimeMs: number
+    /** How long the relay may keep refusing this tunnel's tokens before the leg ends. */
+    relayRefusedMaxMs: number
+    /** Longest pause between two relay dials; refusals further apart than this are not one episode. */
+    reconnectMaxMs: number
     now?: () => number
 }
 
@@ -34,23 +39,24 @@ export interface ControlEvents {
 }
 
 export type PeerKeyOutcome =
-    { ok: true; accepted: boolean; generation: number } | { ok: false; reason: PeerKeyRejection | 'not_awaiting' }
+    | { ok: true; accepted: boolean; generation: number }
+    | { ok: false; reason: PeerKeyRejection | 'not_awaiting' | 'superseded' }
 
 export type RelayTokenOutcome =
     | { ok: true; expiresAt: string }
-    | { ok: false; reason: 'undecodable' | 'mismatch' | 'expired' | 'too_far' | 'older' }
+    | { ok: false; reason: 'undecodable' | 'mismatch' | 'expired' | 'too_far' | 'older' | 'refused' }
 
 type RelayTokenView = { relaySessionId?: unknown; role?: unknown; fingerprint?: unknown; exp?: unknown }
 
 type FlagReason = Exclude<StatusReport['reason'], 'interval'>
 
-// A final report stays flagged until the process is gone; the others are cleared by an acknowledgement.
 // Allowance for the issuer's clock running ahead of this one when judging a token's expiry.
 const TOKEN_CLOCK_SKEW_MS = 60_000
 
 // Latest instant a Date represents, in seconds.
 const MAX_EXP_S = 8.64e12
 
+// A final report stays flagged until the process is gone; the others are cleared by an acknowledgement.
 const FINAL_REASONS: ReadonlySet<FlagReason> = new Set(['terminal', 'shutdown'])
 
 // The tunnel carries the relay token and never verifies it; it reads the claims only to refuse one
@@ -85,21 +91,30 @@ export class Control extends EventEmitter<ControlEvents> {
     private relayToken: string
     private lastSeenGeneration: number | undefined
     private lastSeenFingerprint: string | undefined
-    /** Fingerprints of peer keys a newer generation has replaced: a PEER frame naming one is a stale socket. */
+    /**
+     * Fingerprints of peer keys that are over: replaced by another key, or held when the relay showed
+     * the peer with a different one. A PEER frame naming one is a stale socket, and its blob is not
+     * taken again under a higher number unless the relay shows that key attached.
+     */
     private readonly supersededFingerprints = new Set<string>()
     private awaiting: number | undefined = 1
     private rejected = false
-    private pending: { reason: FlagReason; seq: number } | undefined
-    private nearLimitForwarded = false
+    /** `offered` is the cap spend at the first read under this number: the least its forwarder can have seen. */
+    private pending: { reason: FlagReason; seq: number; offered?: CapsConsumed } | undefined
+    /** Cap spend the Setup App is known to have forwarded under a flag. */
+    private acknowledgedSpend: CapsConsumed | undefined
+    /** The token the relay last refused, and the run of refusals it belongs to. */
+    private refusedToken: string | undefined
+    private refusals: { since: number; last: number } | undefined
     private seq = 0
     private reads = 0
     private messagesSent = 0
     private messagesAcked = 0
     private messagesReceived = 0
     private readonly now: () => number
-    private finalReadDone!: () => void
-    private readonly finalReadPromise = new Promise<void>((resolve) => {
-        this.finalReadDone = resolve
+    private finalAckDone!: () => void
+    private readonly finalAckPromise = new Promise<void>((resolve) => {
+        this.finalAckDone = resolve
     })
 
     constructor(private readonly deps: ControlDeps) {
@@ -112,13 +127,12 @@ export class Control extends EventEmitter<ControlEvents> {
         this.deps.channel.on('delivery', (event) => {
             if (event.type === 'sent' && !event.resend) this.messagesSent++
             if (event.type === 'acked') this.messagesAcked++
-            if (event.type === 'delivered') {
-                this.messagesReceived++
-                // Once per tunnel: a cap stays nearly spent, and a new flag per message would outrun
-                // every acknowledgement. Raised again only if a later flag displaced it unforwarded.
-                const raised = this.nearLimitForwarded || this.pending?.reason === 'near_limit'
-                if (!raised && this.deps.caps?.nearLimit()) this.flag('near_limit')
-            }
+            if (event.type === 'delivered') this.messagesReceived++
+        })
+        this.deps.channel.relay.on('tokenRefused', (token) => this.relayTokenRefused(token))
+        this.deps.channel.relay.on('admitted', () => {
+            this.refusedToken = undefined
+            this.refusals = undefined
         })
         this.deps.lifecycle.onTransition((transition) => {
             if (this.deps.lifecycle.isTerminal()) return this.flag('terminal')
@@ -141,11 +155,29 @@ export class Control extends EventEmitter<ControlEvents> {
         this.flag('shutdown')
     }
 
-    /** The Setup App forwarded the flagged report with this sequence number; a final one stays. */
+    /** The Setup App forwarded the flagged report with this sequence number; a final one stays, and releases the exit. */
     acknowledge(seq: number): void {
-        if (this.pending?.seq !== seq || FINAL_REASONS.has(this.pending.reason)) return
-        if (this.pending.reason === 'near_limit') this.nearLimitForwarded = true
+        if (this.pending?.seq !== seq) return
+        if (FINAL_REASONS.has(this.pending.reason)) return this.finalAckDone()
+        this.acknowledgedSpend = this.pending.offered
         this.pending = undefined
+    }
+
+    // Near a limit, spend the Management App has not heard of is spend a re-provision hands back. So
+    // any spend since the last acknowledged report raises the flag again. Decided when status is read
+    // rather than per message: one flag at a time, so an acknowledgement always matches it.
+    private flagUnreportedSpend(): void {
+        const { caps } = this.deps
+        if (this.pending || !caps?.nearLimit()) return
+        const spent = caps.consumed()
+        const known = this.acknowledgedSpend
+        if (
+            known?.rounds === spent.rounds &&
+            known.responsePlaintextBytes === spent.responsePlaintextBytes &&
+            known.queryPlaintextBytes === spent.queryPlaintextBytes
+        )
+            return
+        this.flag('near_limit')
     }
 
     /** The current relay token — the relay client's token provider. */
@@ -166,9 +198,12 @@ export class Control extends EventEmitter<ControlEvents> {
         return this.reads > 0
     }
 
-    /** Resolves once a status read has returned a final (terminal or shutdown) report. */
-    finalRead(): Promise<void> {
-        return this.finalReadPromise
+    /**
+     * Resolves once a final (terminal or shutdown) report has been acknowledged. Not on a read: one by
+     * anything but the broker, or whose forward then failed, would let the tunnel go unreported.
+     */
+    finalAcknowledged(): Promise<void> {
+        return this.finalAckPromise
     }
 
     // ---- relay token ---------------------------------------------------------------------
@@ -197,10 +232,29 @@ export class Control extends EventEmitter<ControlEvents> {
             log.warn('control.relay_token_too_far', { legId: bundle.legId, expiresAt })
             return { ok: false, reason: 'too_far' }
         }
-        if (exp < (expOf(this.relayToken) ?? 0)) return { ok: false, reason: 'older' }
+        if (token === this.refusedToken) return { ok: false, reason: 'refused' }
+        // A token the relay has refused protects nothing, however late it expires.
+        const heldIsRefused = this.relayToken === this.refusedToken
+        if (!heldIsRefused && exp < (expOf(this.relayToken) ?? 0)) return { ok: false, reason: 'older' }
         this.relayToken = token
         log.info('control.relay_token_replaced', { legId: bundle.legId, expiresAt })
         return { ok: true, expiresAt }
+    }
+
+    // The relay is the one party that can judge a token, so its refusal is what exposes a forged one.
+    // Ask for a replacement at once; if none is ever admitted, end the leg rather than sit in
+    // CHANNEL_UP with no relay and no error.
+    private relayTokenRefused(token: string): void {
+        const now = this.now()
+        // A long gap means the relay was unreachable in between, not that it kept refusing.
+        const sameRun = this.refusals && now - this.refusals.last <= 2 * this.deps.reconnectMaxMs
+        this.refusals = { since: sameRun ? this.refusals!.since : now, last: now }
+        const refusedForMs = now - this.refusals.since
+        // Otherwise a replacement arrived while that dial was under way.
+        if (token === this.relayToken) this.refusedToken = token
+        log.error('control.relay_token_refused', { legId: this.deps.bundle.legId, refusedForMs })
+        if (refusedForMs >= this.deps.relayRefusedMaxMs)
+            this.deps.lifecycle.fail('ERRORED', 'the relay kept refusing the relay token')
     }
 
     // ---- peer key ------------------------------------------------------------------------
@@ -209,7 +263,8 @@ export class Control extends EventEmitter<ControlEvents> {
     peerRejoined(fingerprint?: string): void {
         // The relay still showing the peer's previous socket, after its newer key was already delivered.
         if (fingerprint && this.supersededFingerprints.has(fingerprint)) return
-        this.awaiting = (this.lastSeenGeneration ?? 0) + 1
+        if (this.lastSeenFingerprint) this.supersededFingerprints.add(this.lastSeenFingerprint)
+        this.awaiting = Math.min((this.lastSeenGeneration ?? 0) + 1, MAX_KEY_GENERATION)
         log.info('control.awaiting_peer_key', { legId: this.deps.bundle.legId, generation: this.awaiting })
     }
 
@@ -226,10 +281,15 @@ export class Control extends EventEmitter<ControlEvents> {
         if ((state === 'CHANNEL_UP' || state === 'CLOSING') && this.awaiting === undefined) {
             return { ok: false, reason: 'not_awaiting' }
         }
+        // The generation is not signed, so whoever delivers the blob can renumber it. It orders keys in
+        // the ordinary case, but alone it would let one genuine blob under a huge number shut out every
+        // later key. The relay showing this very key attached is better evidence of what is current.
+        const { relay } = this.deps.channel
+        const attached = relay.peerAttached && relay.peer.fingerprint === blob.fingerprint
+        const held = this.lastSeenGeneration
         const verdict = verifyPeerKey(blob, {
             bundle,
-            lastSeenGeneration: this.lastSeenGeneration,
-            requireNewer: this.lastSeenGeneration !== undefined,
+            ...(attached ? {} : { lastSeenGeneration: held, requireNewer: held !== undefined }),
         })
         if (!verdict.ok) {
             // A stale generation is a late delivery, not an attack signal; anything else is loud and
@@ -245,11 +305,18 @@ export class Control extends EventEmitter<ControlEvents> {
             }
             return verdict
         }
-        if (this.lastSeenFingerprint) this.supersededFingerprints.add(this.lastSeenFingerprint)
+        if (!attached && this.supersededFingerprints.has(blob.fingerprint)) {
+            log.warn('control.peer_key_superseded', { legId: bundle.legId, generation: blob.generation })
+            return { ok: false, reason: 'superseded' }
+        }
+        if (this.lastSeenFingerprint && this.lastSeenFingerprint !== blob.fingerprint)
+            this.supersededFingerprints.add(this.lastSeenFingerprint)
+        this.supersededFingerprints.delete(blob.fingerprint)
         this.lastSeenGeneration = verdict.peer.generation
         this.lastSeenFingerprint = verdict.peer.fingerprint
         this.rejected = false
-        if (this.awaiting !== undefined && verdict.peer.generation >= this.awaiting) this.awaiting = undefined
+        if (this.awaiting !== undefined && (attached || verdict.peer.generation >= this.awaiting))
+            this.awaiting = undefined
         log.info('control.peer_key_verified', { legId: bundle.legId, generation: verdict.peer.generation })
         this.deps.verifiedPeer(verdict.peer)
         return { ok: true, accepted: true, generation: verdict.peer.generation }
@@ -296,10 +363,12 @@ export class Control extends EventEmitter<ControlEvents> {
      * something other than the broker, does not consume it.
      */
     readStatus(): LocalStatusResponse {
+        this.flagUnreportedSpend()
+        if (this.pending) this.pending.offered ??= this.deps.caps?.consumed()
         const reason = this.pending?.reason ?? 'interval'
         this.reads++
         const relayTokenExpiresAt = expiryOf(this.relayToken)
-        const status: LocalStatusResponse = {
+        return {
             state: this.deps.lifecycle.state,
             report: this.buildReport(reason),
             ...(this.pending ? { reportSeq: this.pending.seq } : {}),
@@ -307,8 +376,7 @@ export class Control extends EventEmitter<ControlEvents> {
                 ? { awaitingPeerGeneration: this.awaiting }
                 : {}),
             ...(relayTokenExpiresAt ? { relayTokenExpiresAt } : {}),
+            ...(this.relayToken === this.refusedToken ? { relayTokenRefused: true as const } : {}),
         }
-        if (reason !== 'interval' && FINAL_REASONS.has(reason)) this.finalReadDone()
-        return status
     }
 }

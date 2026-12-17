@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { MAX_KEY_GENERATION } from '@/schemas/channel'
 
 // Setup-App-facing provisioning contract (owned by this repo — plan §0.3). `GET /local/identity`
 // returns IdentityResponse; `POST /local/configure` accepts ConfigurationBundle. The routes the
@@ -85,7 +86,7 @@ export const ConfigurationBundleSchema = z.object({
     orgSlug: OrgSlug,
     peerOrgSlug: OrgSlug,
     /** This tunnel's directory-assigned key generation, learned by the Setup App at PUT /tunnel/keys. */
-    keyGeneration: z.int().positive(),
+    keyGeneration: z.int().positive().max(MAX_KEY_GENERATION),
     relay: z.object({
         endpoint: z.url({ protocol: /^(wss|ws|https|http)$/ }),
         sessionId: Id,

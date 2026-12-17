@@ -24,8 +24,8 @@ export type ExitPolicyOptions = {
     /** Keep the local API up this long after the terminal state so the RC can read the terminal body. */
     graceMs: number
     /**
-     * How long to wait for the Setup App to read the final status before giving up on it. It has to
-     * cover the Setup App's poll interval plus one slow Management App call, or the report is lost.
+     * How long to wait for the Setup App to acknowledge the final status before giving up on it. It has
+     * to cover the Setup App's poll interval plus one slow Management App call, or the report is lost.
      */
     reportTimeoutMs?: number
     sleep?: (ms: number) => Promise<void>
@@ -58,9 +58,9 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
         if (exiting) return
         exiting = true
         log.info('tunnel.exiting', { code, reason, state: tunnel.lifecycle.state })
-        // Let a Setup App that is collecting status read the terminal report before the API goes away.
+        // Let a Setup App that is collecting status forward the terminal report before the API goes away.
         const control = tunnel.control
-        if (control?.hasReader) await Promise.race([control.finalRead(), sleep(reportTimeoutMs), hurried])
+        if (control?.hasReader) await Promise.race([control.finalAcknowledged(), sleep(reportTimeoutMs), hurried])
         await Promise.race([sleep(options.graceMs), hurried])
         tunnel.stop()
         await close(tunnel.server).catch(() => undefined)
@@ -83,7 +83,10 @@ export const installExitPolicy = (tunnel: Tunnel, options: ExitPolicyOptions): E
             const control = tunnel.control
             if (control?.hasReader && !tunnel.lifecycle.isTerminal()) {
                 control.flagShutdown()
-                await Promise.race([control.finalRead(), sleep(Math.min(reportTimeoutMs, SHUTDOWN_REPORT_MAX_MS))])
+                await Promise.race([
+                    control.finalAcknowledged(),
+                    sleep(Math.min(reportTimeoutMs, SHUTDOWN_REPORT_MAX_MS)),
+                ])
             }
             tunnel.stop()
             await close(tunnel.server).catch(() => undefined)

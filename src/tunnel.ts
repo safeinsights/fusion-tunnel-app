@@ -149,6 +149,8 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
                 caps,
                 verifiedPeer: (peer) => tunnel.verifiedPeer(peer),
                 relayTokenMaxLifetimeMs: config.tuning.relayTokenMaxLifetimeMs,
+                relayRefusedMaxMs: config.tuning.relayRefusedMaxMs,
+                reconnectMaxMs: config.tuning.reconnectMaxMs,
                 now: () => now().getTime(),
             })
             // Before the CONFIGURED transition, so the first status read already carries it.
@@ -253,6 +255,11 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
                     reason: outcome.reason,
                 })
             }
+            if (outcome.reason === 'superseded') {
+                return error(409, 'CONFLICT', 'this peer key was already replaced and the relay does not show it', {
+                    reason: outcome.reason,
+                })
+            }
             return error(422, 'PEER_KEY_REJECTED', 'the peer key failed verification', { reason: outcome.reason })
         }
         const body: PeerKeyDeliveryResponse = {
@@ -276,6 +283,7 @@ export const createTunnel = (config: ServerConfig, deps: TunnelDeps = {}): Tunne
                 expired: 'the relay token has already expired',
                 too_far: 'the relay token expires later than the issuer allows',
                 older: 'the relay token expires before the one already held',
+                refused: 'the relay has already refused this token',
             }[outcome.reason]
             return error(409, 'CONFLICT', why, { reason: outcome.reason })
         }
