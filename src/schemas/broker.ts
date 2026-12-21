@@ -31,7 +31,7 @@ export type PeerKeyDeliveryResponse = z.infer<typeof PeerKeyDeliveryResponseSche
 /**
  * POST /local/relay-token. The token must be for the session, role and key fingerprint of this
  * tunnel, unexpired, and not expire before the one it replaces (409 otherwise). Once the relay has refused
- * the held token the last rule is dropped, and that exact token is not taken again.
+ * the held token the last rule is dropped; a token the relay has refused is not taken again.
  */
 export const RelayTokenDeliverySchema = z.object({ relayToken: z.string().min(1).max(8192) })
 export type RelayTokenDelivery = z.infer<typeof RelayTokenDeliverySchema>
@@ -69,3 +69,11 @@ export type LocalStatusResponse = z.infer<typeof LocalStatusResponseSchema>
 /** POST /local/status/ack. Idempotent; an older or unknown number changes nothing. */
 export const StatusAckSchema = z.object({ reportSeq: z.int().positive() })
 export type StatusAck = z.infer<typeof StatusAckSchema>
+
+/**
+ * 200. `acknowledged` is false when the number is not that of the report now on offer, or when cap
+ * spend has moved past a `shutdown` report: read status again and forward what it offers. Stop
+ * serving the tunnel only once a final report's acknowledgement answers true.
+ */
+export const StatusAckResponseSchema = z.object({ state: z.enum(STATES), acknowledged: z.boolean() })
+export type StatusAckResponse = z.infer<typeof StatusAckResponseSchema>

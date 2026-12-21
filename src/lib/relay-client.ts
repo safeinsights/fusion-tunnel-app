@@ -37,7 +37,8 @@ export type RelayClientOptions = {
 }
 
 export interface RelayClientEvents {
-    admitted: [header: AdmittedHeader]
+    /** The relay accepted this token. */
+    admitted: [header: AdmittedHeader, token: string]
     /** The peer attached or detached (also fired right after ADMITTED with the peer's state). */
     peer: [peer: PeerHeader]
     frame: [frame: Frame]
@@ -210,7 +211,7 @@ export class RelayClient extends EventEmitter<RelayClientEvents> {
                     role: h.role,
                     peerAttached: h.peer.attached,
                 })
-                this.emit('admitted', h)
+                this.emit('admitted', h, this.dialToken)
                 this.emit('peer', h.peer)
                 return
             }

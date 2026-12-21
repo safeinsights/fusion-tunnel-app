@@ -1,6 +1,6 @@
 {
     "name": "fusion-tunnel-app",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "description": "SafeInsights Fusion Tunnel App",
     "packageManager": "pnpm@11.1.3",
     "engines": {

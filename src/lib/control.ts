@@ -103,8 +103,9 @@ export class Control extends EventEmitter<ControlEvents> {
     private pending: { reason: FlagReason; seq: number; offered?: CapsConsumed } | undefined
     /** Cap spend the Setup App is known to have forwarded under a flag. */
     private acknowledgedSpend: CapsConsumed | undefined
-    /** The token the relay last refused, and the run of refusals it belongs to. */
-    private refusedToken: string | undefined
+    /** Tokens the relay has refused, kept until they expire: an admission on another one does not redeem them. */
+    private readonly refusedTokens = new Set<string>()
+    /** The current run of refusals. */
     private refusals: { since: number; last: number } | undefined
     private seq = 0
     private reads = 0
@@ -130,8 +131,8 @@ export class Control extends EventEmitter<ControlEvents> {
             if (event.type === 'delivered') this.messagesReceived++
         })
         this.deps.channel.relay.on('tokenRefused', (token) => this.relayTokenRefused(token))
-        this.deps.channel.relay.on('admitted', () => {
-            this.refusedToken = undefined
+        this.deps.channel.relay.on('admitted', (_header, token) => {
+            this.refusedTokens.delete(token)
             this.refusals = undefined
         })
         this.deps.lifecycle.onTransition((transition) => {
@@ -155,12 +156,37 @@ export class Control extends EventEmitter<ControlEvents> {
         this.flag('shutdown')
     }
 
-    /** The Setup App forwarded the flagged report with this sequence number; a final one stays, and releases the exit. */
-    acknowledge(seq: number): void {
-        if (this.pending?.seq !== seq) return
-        if (FINAL_REASONS.has(this.pending.reason)) return this.finalAckDone()
-        this.acknowledgedSpend = this.pending.offered
+    /**
+     * The Setup App forwarded the flagged report with this sequence number; a final one stays, and
+     * releases the exit. False when that report is not the last word: a newer one is, or will be, on
+     * offer, and the Setup App has to read status again.
+     */
+    acknowledge(seq: number): boolean {
+        if (this.pending?.seq !== seq) return false
+        const { reason, offered } = this.pending
+        // A stopping tunnel serves queries until it exits, so the report just forwarded may already be
+        // short of the spend, and the replacement tunnel would be seeded with the lower count.
+        if (reason === 'shutdown' && !this.spendIs(offered)) {
+            this.pending = { reason, seq: ++this.seq }
+            return false
+        }
+        if (FINAL_REASONS.has(reason)) {
+            this.finalAckDone()
+            return true
+        }
+        this.acknowledgedSpend = offered
         this.pending = undefined
+        return true
+    }
+
+    /** Whether cap spend still stands at `known`. A destination meters nothing, so there it always does. */
+    private spendIs(known: CapsConsumed | undefined): boolean {
+        const spent = this.deps.caps?.consumed()
+        return (
+            known?.rounds === spent?.rounds &&
+            known?.responsePlaintextBytes === spent?.responsePlaintextBytes &&
+            known?.queryPlaintextBytes === spent?.queryPlaintextBytes
+        )
     }
 
     // Near a limit, spend the Management App has not heard of is spend a re-provision hands back. So
@@ -168,15 +194,7 @@ export class Control extends EventEmitter<ControlEvents> {
     // rather than per message: one flag at a time, so an acknowledgement always matches it.
     private flagUnreportedSpend(): void {
         const { caps } = this.deps
-        if (this.pending || !caps?.nearLimit()) return
-        const spent = caps.consumed()
-        const known = this.acknowledgedSpend
-        if (
-            known?.rounds === spent.rounds &&
-            known.responsePlaintextBytes === spent.responsePlaintextBytes &&
-            known.queryPlaintextBytes === spent.queryPlaintextBytes
-        )
-            return
+        if (this.pending || !caps?.nearLimit() || this.spendIs(this.acknowledgedSpend)) return
         this.flag('near_limit')
     }
 
@@ -232,13 +250,16 @@ export class Control extends EventEmitter<ControlEvents> {
             log.warn('control.relay_token_too_far', { legId: bundle.legId, expiresAt })
             return { ok: false, reason: 'too_far' }
         }
-        if (token === this.refusedToken) return { ok: false, reason: 'refused' }
+        if (this.refusedTokens.has(token)) return { ok: false, reason: 'refused' }
         // A token the relay has refused protects nothing, however late it expires.
-        const heldIsRefused = this.relayToken === this.refusedToken
-        if (!heldIsRefused && exp < (expOf(this.relayToken) ?? 0)) return { ok: false, reason: 'older' }
+        if (!this.heldTokenRefused && exp < (expOf(this.relayToken) ?? 0)) return { ok: false, reason: 'older' }
         this.relayToken = token
         log.info('control.relay_token_replaced', { legId: bundle.legId, expiresAt })
         return { ok: true, expiresAt }
+    }
+
+    private get heldTokenRefused(): boolean {
+        return this.refusedTokens.has(this.relayToken)
     }
 
     // The relay is the one party that can judge a token, so its refusal is what exposes a forged one.
@@ -250,10 +271,13 @@ export class Control extends EventEmitter<ControlEvents> {
         const sameRun = this.refusals && now - this.refusals.last <= 2 * this.deps.reconnectMaxMs
         this.refusals = { since: sameRun ? this.refusals!.since : now, last: now }
         const refusedForMs = now - this.refusals.since
-        // Otherwise a replacement arrived while that dial was under way.
-        if (token === this.relayToken) this.refusedToken = token
+        // An expired token is refused for that alone, so only the held one still needs remembering.
+        for (const old of this.refusedTokens)
+            if (old !== this.relayToken && (expOf(old) ?? 0) * 1000 <= now) this.refusedTokens.delete(old)
+        this.refusedTokens.add(token)
         log.error('control.relay_token_refused', { legId: this.deps.bundle.legId, refusedForMs })
-        if (refusedForMs >= this.deps.relayRefusedMaxMs)
+        // Not over a token replaced while that dial was under way: its replacement has yet to be tried.
+        if (token === this.relayToken && refusedForMs >= this.deps.relayRefusedMaxMs)
             this.deps.lifecycle.fail('ERRORED', 'the relay kept refusing the relay token')
     }
 
@@ -376,7 +400,7 @@ export class Control extends EventEmitter<ControlEvents> {
                 ? { awaitingPeerGeneration: this.awaiting }
                 : {}),
             ...(relayTokenExpiresAt ? { relayTokenExpiresAt } : {}),
-            ...(this.relayToken === this.refusedToken ? { relayTokenRefused: true as const } : {}),
+            ...(this.heldTokenRefused ? { relayTokenRefused: true as const } : {}),
         }
     }
 }
