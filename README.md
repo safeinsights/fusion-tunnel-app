@@ -2,7 +2,7 @@
 
 The SafeInsights **Fusion Tunnel App**: a per-study-job, per-leg enclave container for the Enclave Fusion Framework. It owns all inter-enclave communication and end-to-end encryption (Noise_IK). Researcher code talks only to its enclave-local API through the fusion SDK; the tunnel talks only to the Fusion Relay and the Management App (BMA). It is launched, provisioned and torn down by the Setup App and holds no long-lived secrets: every keypair is minted in memory at launch and dies with the container.
 
-**Status: branch `simplify` (2026-09-24).** Local API v2 (`apiVersion 2.0.0`) and relay wire protocol v2, against a memory-only pass-through relay (`fusion-relay`, branch `simplify`). The in-process harness runs two-party and hub studies against in-repo fakes of the relay and the BMA. Not yet exercised against a real BMA.
+**Status (2026-12-21): 0.1.2 on `main`.** Local API v2 (`apiVersion 2.0.0`) and relay wire protocol v2, against the memory-only pass-through relay (`fusion-relay` `main`, deployed in Sandbox and Dev). CI publishes the image to Harbor and it runs as a service in the Mars U Fusion enclaves (Sandbox, Dev) against the deployed sandbox relay; the in-process harness runs two-party and hub studies against in-repo fakes of the relay and the BMA. Exercised only against the in-repo fake BMA: the Management App has no `/tunnel/*` routes yet.
 
 - Authoritative spec: `SafeInsights Enclave Fusion Architecture Doc-v2.md` (§4.1, §5–§8, §13) in the parent workspace; design changes are recorded in `fusion-decisions.md`
 - Local API contract for SDK authors: `fusion-sdk/spec/local-api.md`
@@ -82,7 +82,7 @@ All tuning values are **provisional** (v2 §15.6) pending load testing against t
 
 ### RC-facing env contract (what the Setup App injects)
 
-`FUSION_ROLE` (`source|destination`); one leg: `FUSION_TUNNEL_ENDPOINT` + `FUSION_TUNNEL_TOKEN`; N legs at the hub: `FUSION_TUNNEL_ENDPOINTS` + `FUSION_TUNNEL_TOKENS` JSON maps keyed by leg label. `GET /v1/info` returns `{legId, peerOrgSlug, role, direction, state, caps, guards?, operations?, apiVersion}` so a peer-addressed SDK maps each endpoint to a peer.
+`FUSION_ROLE` (`source|destination`); one leg: `FUSION_TUNNEL_ENDPOINT` + `FUSION_TUNNEL_TOKEN`; N legs at the hub: `FUSION_TUNNEL_ENDPOINTS` + `FUSION_TUNNEL_TOKENS` JSON maps keyed by leg label. `GET /v1/info` returns `{apiVersion, studyId, jobId, legId, orgSlug, peerOrgSlug, role, direction, state, caps, guards?, operations?}` so a peer-addressed SDK maps each endpoint to a peer.
 
 ## CI/CD
 
