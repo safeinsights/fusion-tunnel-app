@@ -25,6 +25,7 @@ export type ApiErrorCode =
     | 'NOT_READY'
     | 'CONFLICT'
     | 'VALIDATION'
+    | 'PEER_KEY_REJECTED'
     | 'NOT_FOUND'
     | 'TOO_LARGE'
     | 'BACKPRESSURE'
@@ -116,10 +117,18 @@ const send = (res: http.ServerResponse, out: Res): void => {
 
 export const createHttpServer = (router: Router, options: { maxBodyBytes: number }): http.Server =>
     http.createServer(async (req, res) => {
-        const path = new URL(req.url ?? '/', 'http://tunnel').pathname
         const method = req.method ?? 'GET'
+        let path: string
+        let matched: ReturnType<Router['match']>
         try {
-            const matched = router.match(method, path)
+            path = new URL(req.url ?? '/', 'http://tunnel').pathname
+            matched = router.match(method, path)
+        } catch {
+            // A target such as `//` or `%` does not parse. Reachable without a token, and an escape from
+            // this async listener is an unhandled rejection, which ends the process.
+            return send(res, error(400, 'VALIDATION', 'malformed request target'))
+        }
+        try {
             if (!matched) return send(res, error(404, 'NOT_FOUND', 'not found'))
             let body: unknown
             if (method !== 'GET' && method !== 'HEAD') {
@@ -142,10 +151,10 @@ export const createHttpServer = (router: Router, options: { maxBodyBytes: number
         }
     })
 
-export const listen = (server: http.Server, port: number): Promise<number> =>
+export const listen = (server: http.Server, port: number, host?: string): Promise<number> =>
     new Promise((resolve, reject) => {
         server.once('error', reject)
-        server.listen(port, () => {
+        server.listen(port, host, () => {
             server.off('error', reject)
             const address = server.address()
             resolve(typeof address === 'object' && address ? address.port : port)

@@ -9,7 +9,7 @@ A tunnel instance serves exactly one source→destination **leg**. In the two-pa
 job has one leg and one tunnel. In the hub topology a SafeInsights-hosted destination job runs
 one tunnel per Data Partner source as sidecars in one task — tunnel-A (peer = Data Partner A)
 and tunnel-B (peer = Data Partner B) — each with its own in-memory keypairs, `connectionId`,
-`relaySessionId`, session nonce, delegated credential, pinned peer-org key and local bearer
+`relaySessionId`, session nonce, pinned peer-org key and local bearer
 token. Each instance runs the two-party protocol verbatim; the research container addresses
 them through the peer-addressed SDK (`GET /v1/info` → `legId`, `peerOrgSlug`).
 

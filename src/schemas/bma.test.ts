@@ -6,6 +6,7 @@ import {
     verifyKeyBlobSignature,
     TUNNEL_KEY_DOMAIN,
     StatusReportSchema,
+    RelaySessionResponseSchema,
 } from './bma'
 import { makeOrgKey, testOrgKey } from '@/testing/fixtures'
 
@@ -67,6 +68,8 @@ describe('StatusReportSchema', () => {
         }
         expect(StatusReportSchema.safeParse(report).success).toBe(true)
         expect(StatusReportSchema.safeParse({ ...report, payload: { rows: [1, 2] } }).success).toBe(false)
+        // a tunnel told to stop holds out one last report for the Setup App to collect
+        expect(StatusReportSchema.safeParse({ ...report, reason: 'shutdown' }).success).toBe(true)
         expect(
             StatusReportSchema.safeParse({
                 ...report,
@@ -77,5 +80,22 @@ describe('StatusReportSchema', () => {
                 },
             }).success,
         ).toBe(false)
+    })
+})
+
+describe('RelaySessionResponseSchema', () => {
+    it('carries no delegated credential: the tunnel holds nothing for the Management App', () => {
+        const parsed = RelaySessionResponseSchema.parse({
+            relayEndpoint: 'wss://relay.test/ws',
+            relaySessionId: 'rs-1',
+            relayToken: 'a.b.c',
+            relayTokenExpiresAt: new Date().toISOString(),
+            role: 'source',
+            direction: 'dp-a->si-hub',
+            peerOrgSlug: 'si-hub',
+            sessionNonce: randomBytes(32).toString('base64url'),
+            credential: 'left-over-from-an-old-bma',
+        })
+        expect(parsed).not.toHaveProperty('credential')
     })
 })

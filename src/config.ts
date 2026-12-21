@@ -18,12 +18,6 @@ export const TUNING_DEFAULTS = Object.freeze({
     /** Exponential reconnect backoff bounds (jitter is applied on top). */
     reconnectMinMs: 500,
     reconnectMaxMs: 30_000,
-    /** Fetch a replacement relay token / credential this long before the current one expires. */
-    tokenRefreshLeadMs: 120_000,
-    /** Content-free status report cadence to the BMA (§12). */
-    statusIntervalMs: 60_000,
-    /** Peer-key directory poll interval from configure until CHANNEL_UP (204 until the peer publishes); restarted when the peer re-publishes, and reused as the retry cadence for token/credential refresh. */
-    peerKeyPollMs: 5_000,
     /** Bound on the CLOSE sequence before the tunnel gives up waiting for acks (§7.6). */
     closeTimeoutMs: 30_000,
     /** Initiator resends handshake message 1 at this cadence while the peer is attached, up to the bound. */
@@ -45,6 +39,22 @@ export const TUNING_DEFAULTS = Object.freeze({
     inboxMaxBytes: 64 * 1024 * 1024,
     /** Keep the local API up this long after a terminal state so the RC can read the terminal body. */
     exitGraceMs: 5_000,
+    /**
+     * How long a tunnel that has ended waits for the Setup App to acknowledge its final status. Must exceed
+     * the Setup App's poll interval plus its slowest Management App call.
+     */
+    statusHandoverMs: 30_000,
+    /**
+     * Longest life the Management App gives a relay token. The tunnel cannot check a token's
+     * signature, so this is what stops a forged one from outliving every genuine replacement.
+     */
+    relayTokenMaxLifetimeMs: 15 * 60 * 1000,
+    /**
+     * How long the relay may keep refusing this tunnel's tokens before the leg ends. Long enough to
+     * ride out a Management App outage that delays a replacement; past it the leg fails loudly
+     * rather than sitting in CHANNEL_UP with no relay.
+     */
+    relayRefusedMaxMs: 15 * 60 * 1000,
 })
 
 export type Tuning = { -readonly [K in keyof typeof TUNING_DEFAULTS]: number }
@@ -55,9 +65,6 @@ export const TUNING_ENV: Readonly<Record<keyof Tuning, string>> = Object.freeze(
     heartbeatMisses: 'FUSION_HEARTBEAT_MISSES',
     reconnectMinMs: 'FUSION_RECONNECT_MIN_MS',
     reconnectMaxMs: 'FUSION_RECONNECT_MAX_MS',
-    tokenRefreshLeadMs: 'FUSION_TOKEN_REFRESH_LEAD_MS',
-    statusIntervalMs: 'FUSION_STATUS_INTERVAL_MS',
-    peerKeyPollMs: 'FUSION_PEERKEY_POLL_MS',
     closeTimeoutMs: 'FUSION_CLOSE_TIMEOUT_MS',
     handshakeRetryMs: 'FUSION_HANDSHAKE_RETRY_MS',
     handshakeMaxAttempts: 'FUSION_HANDSHAKE_MAX_ATTEMPTS',
@@ -70,6 +77,9 @@ export const TUNING_ENV: Readonly<Record<keyof Tuning, string>> = Object.freeze(
     maxMessageBytes: 'FUSION_MAX_MESSAGE_BYTES',
     inboxMaxBytes: 'FUSION_INBOX_MAX_BYTES',
     exitGraceMs: 'FUSION_EXIT_GRACE_MS',
+    statusHandoverMs: 'FUSION_STATUS_HANDOVER_MS',
+    relayTokenMaxLifetimeMs: 'FUSION_RELAY_TOKEN_MAX_LIFETIME_MS',
+    relayRefusedMaxMs: 'FUSION_RELAY_REFUSED_MAX_MS',
 })
 
 type Env = Record<string, string | undefined>

@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest'
+import { request } from 'node:http'
 import { z } from 'zod'
 import {
     bearerMatches,
@@ -68,11 +69,29 @@ describe('http server', () => {
             throw new Error('nope')
         })
         router.register('GET', '/empty', () => noContent())
+        router.register('GET', '/item/:id', (r) => ok(r.params))
         const server = createHttpServer(router, { maxBodyBytes })
         servers.push(server)
         const port = await listen(server, 0)
         return `http://127.0.0.1:${port}`
     }
+
+    it('answers 400 to a request target that does not parse, and keeps serving', async () => {
+        const base = await start()
+        // fetch normalises these away, so send them raw
+        const raw = (path: string) =>
+            new Promise<number>((resolve, reject) => {
+                const { hostname, port } = new URL(base)
+                request({ hostname, port, path }, (res) => {
+                    res.resume()
+                    resolve(res.statusCode!)
+                })
+                    .on('error', reject)
+                    .end()
+            })
+        for (const path of ['//', '///', '//[', '/item/%', '/item/%E0%A4']) expect(await raw(path)).toBe(400)
+        expect((await fetch(`${base}/empty`)).status).toBe(204)
+    })
 
     it('parses JSON, answers 404/400/413/500 with the one error shape', async () => {
         const base = await start()

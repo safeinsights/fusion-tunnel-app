@@ -7,6 +7,7 @@ import {
     popPayload,
     SESSION_FATAL_CODES,
     type AdmittedHeader,
+    type ErrorCode,
     type ErrorHeader,
     type Frame,
     type PeerHeader,
@@ -36,17 +37,22 @@ export type RelayClientOptions = {
 }
 
 export interface RelayClientEvents {
-    admitted: [header: AdmittedHeader]
+    /** The relay accepted this token. */
+    admitted: [header: AdmittedHeader, token: string]
     /** The peer attached or detached (also fired right after ADMITTED with the peer's state). */
     peer: [peer: PeerHeader]
     frame: [frame: Frame]
     fatal: [reason: string, header?: ErrorHeader]
+    /** The relay refused this token at admission (invalid or expired); the client keeps re-dialling. */
+    tokenRefused: [token: string, code: ErrorCode]
     disconnected: [info: { code: number; wasAdmitted: boolean }]
 }
 
 export class RelayClient extends EventEmitter<RelayClientEvents> {
     private ws: WebSocket | null = null
     private dialId = 0
+    /** The token presented on the current socket. */
+    private dialToken = ''
     private attempt = 0
     private reconnectTimer: NodeJS.Timeout | null = null
     private heartbeatTimer: NodeJS.Timeout | null = null
@@ -117,6 +123,7 @@ export class RelayClient extends EventEmitter<RelayClientEvents> {
         }
         if (id !== this.dialId) return
 
+        this.dialToken = token
         const ws = (this.options.wsFactory ?? ((url) => new WebSocket(url)))(this.options.endpoint)
         this.ws = ws
         ws.binaryType = 'nodebuffer'
@@ -204,7 +211,7 @@ export class RelayClient extends EventEmitter<RelayClientEvents> {
                     role: h.role,
                     peerAttached: h.peer.attached,
                 })
-                this.emit('admitted', h)
+                this.emit('admitted', h, this.dialToken)
                 this.emit('peer', h.peer)
                 return
             }
@@ -231,6 +238,12 @@ export class RelayClient extends EventEmitter<RelayClientEvents> {
         })
         if (SESSION_FATAL_CODES.has(header.code) || header.code === 'AUTH_POP_FAILED')
             return this.fatal(header.code, header)
+        if (
+            this.currentState === 'authenticating' &&
+            (header.code === 'AUTH_TOKEN_INVALID' || header.code === 'AUTH_TOKEN_EXPIRED')
+        ) {
+            this.emit('tokenRefused', this.dialToken, header.code)
+        }
         // AUTH_ROLE_OCCUPIED_DISPLACED and admission refusals close the socket; the close handler backs off
         // and re-dials with whatever token the provider hands us next. Retryable errors reach the delivery layer.
         if (this.currentState === 'admitted') this.emit('frame', { type: 'ERROR', header })
