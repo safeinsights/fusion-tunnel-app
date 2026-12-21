@@ -11,7 +11,11 @@ export const main = (): Tunnel => {
     if (!config.provisionToken) throw new ConfigError(`${PROVISION_TOKEN_ENV} is required`)
     const tunnel = createTunnel(config)
     // Exit codes are the Setup App's contract: 0 on CLOSED, 1 on ERRORED, 2 on LIMIT_EXCEEDED.
-    const policy = installExitPolicy(tunnel, { exit: (code) => process.exit(code), graceMs: config.tuning.exitGraceMs })
+    const policy = installExitPolicy(tunnel, {
+        exit: (code) => process.exit(code),
+        graceMs: config.tuning.exitGraceMs,
+        reportTimeoutMs: config.tuning.statusHandoverMs,
+    })
     for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => void policy.shutdown(signal))
     listen(tunnel.server, config.port)
         .then((port) => log.info('tunnel.listening', { port }))

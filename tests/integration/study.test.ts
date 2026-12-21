@@ -59,8 +59,14 @@ describe('two-party study through the fake BMA and relay', () => {
             await until(() => (exits.length === 2 ? true : undefined), 15_000, 'both exits')
             expect(exits).toEqual([0, 0])
             expect(study.relay.session(study.relaySessionId('leg-a'))!.status).toBe('closed')
-            const terminal = study.bma.reports.filter((r) => r.terminal?.code === 'STUDY_COMPLETE')
-            expect(terminal.map((r) => r.role).sort()).toEqual(['destination', 'source'])
+            // each tunnel held its exit until its Setup App read the terminal report; the forward follows
+            const completed = () =>
+                study.bma.reports
+                    .filter((r) => r.terminal?.code === 'STUDY_COMPLETE')
+                    .map((r) => r.role)
+                    .sort()
+            await until(() => (completed().length >= 2 ? true : undefined), 5_000, 'both terminal reports')
+            expect([...new Set(completed())]).toEqual(['destination', 'source'])
         },
     )
 })
@@ -148,7 +154,7 @@ describe('hub study: two legs, one destination enclave', () => {
             study = await twoLegs()
             await study.waitChannelsUp()
             const sourceA = study.leg('leg-a').source.tunnel
-            const rejected = new Promise<string>((resolve) => sourceA.bma!.once('peerKeyRejected', resolve))
+            const rejected = new Promise<string>((resolve) => sourceA.control!.once('peerKeyRejected', resolve))
             // a compromised directory appends, into leg A's hub slot, a blob signed with dp-b's key
             const impostor = createIdentity()
             study.bma.publishKey(
@@ -168,7 +174,8 @@ describe('hub study: two legs, one destination enclave', () => {
                 },
                 study.destinationOrg,
             )
-            sourceA.bma!.refetchPeerKey()
+            // the relay would signal a rejoin; the tunnel raises its flag and its Setup App fetches the new row
+            sourceA.control!.peerRejoined()
             expect(await rejected).toBe('bad_signature')
             expect(sourceA.lifecycle.state).toBe('CHANNEL_UP') // the running channel is untouched
             expect(sourceA.channel!.verifiedPeer?.connectionId).toBe(
@@ -237,8 +244,12 @@ describe('hub study: two legs, one destination enclave', () => {
             // leg A is untouched and still answers
             expect(study.leg('leg-a').destination.tunnel.lifecycle.state).toBe('CHANNEL_UP')
             expect(((await hub.request('dp-a', { op: 'ids' })).payload as { marker: string }).marker).toBe('A')
-            const limited = study.bma.reports.find((r) => r.legId === 'leg-b' && r.terminal?.code === 'LIMIT_EXCEEDED')
-            expect(limited).toBeDefined()
+            // forwarded by the leg's Setup App on its next local poll
+            await until(
+                () => study.bma.reports.find((r) => r.legId === 'leg-b' && r.terminal?.code === 'LIMIT_EXCEEDED'),
+                5_000,
+                'LIMIT_EXCEEDED reported',
+            )
             a.stop()
             await hub.complete().catch(() => undefined)
             await servingA.catch(() => undefined)

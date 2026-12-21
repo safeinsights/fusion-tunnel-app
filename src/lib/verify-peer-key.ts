@@ -5,7 +5,8 @@ import type { ConfigurationBundle } from '@/schemas/provisioning'
 // The peer-key verification chain (v2 §5, invariant 8): the blob's org signature is checked
 // against the PINNED peer-org key from the configuration bundle — never against anything in the
 // directory response — and the generation must be at least as new as the last one seen
-// (bootstrapped from the first fetch; strictly newer when a re-fetch follows a peer restart).
+// (bootstrapped from the first fetch; strictly newer when a re-fetch follows a peer restart). The
+// generation is not signed: the caller decides when it is evidence (Control.deliverPeerKey).
 
 /** A peer whose key passed the chain. `fingerprint` is what the relay reports for that peer's socket. */
 export type VerifiedPeer = { publicKey: Buffer; connectionId: string; generation: number; fingerprint: string }

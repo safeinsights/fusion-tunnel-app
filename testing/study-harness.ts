@@ -2,15 +2,17 @@ import { v4 as uuidv4 } from 'uuid'
 import type { Caps, Role } from '@/schemas/provisioning'
 import { FakeBma, type FakeBmaOptions } from '@/testing/fake-bma'
 import { FakeRelay, type FakeRelayOptions } from '@/testing/fake-relay'
-import { FakeSetupApp } from '@/testing/fake-setup-app'
+import { FakeSetupApp, type Broker, type BrokerOptions } from '@/testing/fake-setup-app'
 import { makeOrgKey, startTunnel, type OrgKeypair, type RunningTunnel } from '@/testing/fixtures'
 import type { TunnelEndpoint } from '@/testing/rc-client'
 import { testBmaKey } from '@/testing/relay-tokens'
 
 // BMA-driven study harness (plan Phase 9): fake relay + fake BMA + one fake Setup App per org, and
 // one tunnel per (leg, role) provisioned exactly as production would be — key publication, relay
-// session, delegated credential, pinned peer-org key. One leg is the two-party study; several legs
-// sharing the destination org are the hub (one destination tunnel per leg, plan §10).
+// session, pinned peer-org key — and then brokered by its Setup App for the rest of the study (peer
+// key, relay-token refresh, status), since the tunnel reaches nothing but the relay. One leg is the
+// two-party study; several legs sharing the destination org are the hub (one destination tunnel per
+// leg, plan §10).
 
 export type LegSpec = {
     legId: string
@@ -28,9 +30,18 @@ export type StudyOptions = {
     env?: Record<string, string>
     relayOptions?: Partial<FakeRelayOptions>
     bmaOptions?: Partial<FakeBmaOptions>
+    brokerOptions?: BrokerOptions
 }
 
-export type StudyTunnel = RunningTunnel & { role: Role; legId: string; org: string; token: string; jobId: string }
+export type StudyTunnel = RunningTunnel & {
+    role: Role
+    legId: string
+    org: string
+    token: string
+    jobId: string
+    /** This tunnel's Setup App broker loop. */
+    broker: Broker
+}
 
 export type StudyLeg = {
     legId: string
@@ -59,11 +70,11 @@ export type Study = {
 }
 
 const TUNNEL_ENV = {
-    FUSION_PEERKEY_POLL_MS: '50',
-    FUSION_STATUS_INTERVAL_MS: '500',
     FUSION_HANDSHAKE_RETRY_MS: '50',
     FUSION_LONGPOLL_MS: '150',
 }
+
+const BROKER: BrokerOptions = { pollMs: 25, statusIntervalMs: 500 }
 
 export const startStudy = async (options: StudyOptions): Promise<Study> => {
     const studyId = options.studyId ?? `study-${uuidv4()}`
@@ -92,11 +103,10 @@ export const startStudy = async (options: StudyOptions): Promise<Study> => {
         const peerOrg = role === 'source' ? destinationOrg : leg.sourceOrg
         const running = await startTunnel({
             env: { ...TUNNEL_ENV, ...options.env, ...(role === 'source' ? leg.sourceEnv : leg.destinationEnv) },
-            deps: { bma: {} },
         })
         const token = `token-${leg.legId}-${role}-${uuidv4()}`
         const jobId = `job-${org}`
-        const result = await setupApps[org].provision(running.baseUrl, {
+        const request = {
             studyId,
             jobId,
             legId: leg.legId,
@@ -105,10 +115,12 @@ export const startStudy = async (options: StudyOptions): Promise<Study> => {
             peerOrgPublicKeyPem: orgKeys[peerOrg].pem,
             localApiToken: token,
             caps: role === 'source' ? leg.caps : undefined,
-            capsConsumed: role === 'source' && capsFromBma ? 'bma' : undefined,
-        })
+            capsConsumed: role === 'source' && capsFromBma ? ('bma' as const) : undefined,
+        }
+        const result = await setupApps[org].provision(running.baseUrl, request)
         if (result.configureStatus !== 200) throw new Error(`configure returned ${result.configureStatus}`)
-        return { ...running, role, legId: leg.legId, org, token, jobId }
+        const broker = setupApps[org].broker(running.baseUrl, request, { ...BROKER, ...options.brokerOptions })
+        return { ...running, role, legId: leg.legId, org, token, jobId, broker }
     }
 
     const legs: StudyLeg[] = []
@@ -158,6 +170,7 @@ export const startStudy = async (options: StudyOptions): Promise<Study> => {
             const spec = options.legs.find((s) => s.legId === legId)!
             const old = role === 'source' ? l.source : l.destination
             const survivor = role === 'source' ? l.destination : l.source
+            old.broker.stop()
             old.tunnel.stop()
             await old.close()
             const next = await provision(spec, role, role === 'source')
@@ -177,6 +190,7 @@ export const startStudy = async (options: StudyOptions): Promise<Study> => {
         close: async () => {
             for (const l of legs) {
                 for (const side of [l.source, l.destination]) {
+                    side.broker.stop()
                     side.tunnel.stop()
                     await side.close()
                 }

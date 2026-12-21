@@ -6,6 +6,9 @@ import { MAX_CHUNK_BYTES } from '@/relay-protocol'
 
 export const NOISE_PROTOCOL = 'Noise_IK_25519_ChaChaPoly_BLAKE2b'
 
+/** Key generations are bound into the prologue as u32; one that does not fit can never handshake. */
+export const MAX_KEY_GENERATION = 0xffff_ffff
+
 /**
  * Handshake prologue (v2 §6) — binds studyId ‖ relaySessionId ‖ both org slugs ‖ both roles ‖
  * both key generations ‖ the BMA-minted session nonce. Roles are bound positionally: the source
@@ -27,8 +30,8 @@ export const PrologueInputsSchema = z.object({
     relaySessionId: z.string().min(1).max(128),
     sourceOrgSlug: z.string().min(1).max(64),
     destinationOrgSlug: z.string().min(1).max(64),
-    sourceGeneration: z.int().positive().max(0xffff_ffff),
-    destinationGeneration: z.int().positive().max(0xffff_ffff),
+    sourceGeneration: z.int().positive().max(MAX_KEY_GENERATION),
+    destinationGeneration: z.int().positive().max(MAX_KEY_GENERATION),
     /** 32 raw bytes. */
     sessionNonce: z.instanceof(Buffer).refine((b) => b.byteLength === 32, { message: 'sessionNonce must be 32 bytes' }),
 })
